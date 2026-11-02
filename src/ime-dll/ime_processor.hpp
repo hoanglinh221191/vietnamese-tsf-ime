@@ -1195,6 +1195,17 @@ private:
         ULONGLONG tick = 0;
     };
     std::optional<HostBoundaryHandedOn> host_boundary_handed_on_;
+    // The last real key that is not a modifier, and in which document. See
+    // vn_ime::AppendOnlyReconversionAllowed. The context is compared, never
+    // used.
+    struct LastKeyInDocument {
+        ITfContext* context = nullptr;
+        bool edited_back = false;  // Backspace or Delete
+        bool typed_word = false;   // a letter this service took for a word
+    };
+    std::optional<LastKeyInDocument> last_key_in_document_;
+    [[nodiscard]] bool AppendOnlyReconversionAllowed(
+        ITfContext* pic) const noexcept;
     // Called as a key sink lets go of a real key: `eaten` or left to the host.
     void NoteKeyOutcome(
         ITfContext* pic, WPARAM wParam, LPARAM lParam, bool eaten);

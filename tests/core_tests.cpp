@@ -13817,6 +13817,50 @@ void test_vni_digit_without_word() {
     assert_eq(stroke.GetDisplayString(), L"đ", "VNI d9 is still đ");
 }
 
+// ChatGPT: a long suggested reply ending in "nhé", and t typed to start a new
+// message came out nhét. The suggestion is reported as text before the
+// caret, so t was taken for the end of "nhé" and the word was typed again
+// with real keys - whose first Backspace dismissed the suggestion. A key that
+// only adds itself to the word is now typed as it is, unless the word is
+// known to be the user's.
+void test_append_only_reconversion() {
+    std::cout << "\nRunning test_append_only_reconversion..." << std::endl;
+    using vn_ime::AppendOnlyReconversionAllowed;
+    using vn_ime::ReconversionOnlyAppendsKey;
+
+    const auto candidate = [](std::wstring_view word, wchar_t key,
+                              InputMethod method) {
+        const auto c = BuildReconversionCandidateWithSelection(
+            word, word.length(), word.length(), key, method);
+        return c ? c->replacement : std::wstring();
+    };
+
+    // What the keys do to the word.
+    const std::wstring nhet = candidate(L"nhé", L't', InputMethod::VNI);
+    assert_eq(nhet, L"nhét", "nhé and t is nhét");
+    assert_true(ReconversionOnlyAppendsKey(L"nhé", nhet, L't', true),
+                "nhét is nhé with t added: only an append");
+    const std::wstring voi = candidate(L"vơ", L'i', InputMethod::VNI);
+    assert_true(ReconversionOnlyAppendsKey(L"vơ", voi, L'i', true),
+                "vơ and i is vơi: only an append too");
+    const std::wstring nhe_s = candidate(L"nhe", L's', InputMethod::Telex);
+    assert_eq(nhe_s, L"nhé", "Telex nhe and s is nhé");
+    assert_true(!ReconversionOnlyAppendsKey(L"nhe", nhe_s, L's', true),
+                "A tone key changes the word: a real rewrite, kept");
+    assert_true(!ReconversionOnlyAppendsKey(L"nhé", nhet, L't', false),
+                "The caret inside the word: not an append at the end");
+
+    // When the append still goes ahead.
+    assert_true(AppendOnlyReconversionAllowed(true, true, false),
+                "Backspaced into the word (vơi, Backspace, i1 is với): kept");
+    assert_true(AppendOnlyReconversionAllowed(true, false, true),
+                "The word was being typed here: kept");
+    assert_true(!AppendOnlyReconversionAllowed(true, false, false),
+                "After Enter, a click, nothing typed: the text may be the page's");
+    assert_true(!AppendOnlyReconversionAllowed(false, true, true),
+                "The last key went to another document");
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -13917,6 +13961,7 @@ int main() {
     test_delayed_key_checks_its_target();
     test_uia_object_given_back();
     test_vni_digit_without_word();
+    test_append_only_reconversion();
 
     std::cout << "\n========================================" << std::endl;
     std::cout << " TESTS SUMMARY: " << std::endl;

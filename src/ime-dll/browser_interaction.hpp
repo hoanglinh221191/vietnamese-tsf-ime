@@ -349,6 +349,33 @@ inline constexpr bool IsHostBoundaryInFlight(
            now - handed_on_tick < kHostBoundaryInFlightMs;
 }
 
+// A reconversion that only adds the key to the end of the word before the
+// caret: "nhé" and t is nhét, which the t typed on its own would show too.
+inline bool ReconversionOnlyAppendsKey(
+    std::wstring_view word, std::wstring_view replacement, wchar_t key,
+    bool caret_at_word_end) noexcept {
+    return caret_at_word_end && !word.empty() &&
+           replacement.length() == word.length() + 1 &&
+           replacement.substr(0, word.length()) == word &&
+           replacement.back() == key;
+}
+
+// Whether such a reconversion still goes ahead in a transitory store, where
+// it is real keys: Backspaces over the word, then the word typed back. It is
+// how a word the user came back to goes on ("vơi", Backspace, then i1 is
+// với, not vơí), so it is kept where the word before the caret is known to
+// be the user's: the last key in this document was a Backspace or Delete, or
+// a letter this service took for the word being typed. Anywhere else the
+// text there may be the page's own. ChatGPT reports its suggested reply as
+// text before the caret: t was taken for the end of its last word "nhé", the
+// first Backspace dismissed the suggestion, and nhét was typed into the empty
+// box instead of t.
+inline constexpr bool AppendOnlyReconversionAllowed(
+    bool same_document, bool last_key_edited_back,
+    bool last_key_typed_word) noexcept {
+    return same_document && (last_key_edited_back || last_key_typed_word);
+}
+
 enum class BrowserUrlKeyAction : unsigned char {
     NativeComposition,
     NativeHostKey,

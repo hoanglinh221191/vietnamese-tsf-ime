@@ -3274,6 +3274,21 @@ public:
                                   target.word.length(),
                                   candidate ? candidate->replacement.length() : 0,
                                   candidate ? L"TRUE" : L"FALSE");
+                // Only the key added to the end, in a transitory store, with
+                // nothing to say the word is the user's: the key goes its
+                // ordinary way. See vn_ime::AppendOnlyReconversionAllowed.
+                if (candidate && IsTransitoryContext(pic_) &&
+                    vn_ime::ReconversionOnlyAppendsKey(
+                        target.word, candidate->replacement, ch_,
+                        target.span.selection_start == target.span.selection_end &&
+                            target.span.selection_end == target.span.end) &&
+                    !ime_->AppendOnlyReconversionAllowed(pic_)) {
+                    logger::Log(logger::Level::Debug,
+                                L"Reconvert skipped: the key only adds itself to a word not known to be typed here");
+                    SecureEraseString(candidate->replacement);
+                    SecureEraseString(target.word);
+                    return S_OK;
+                }
                 if (candidate) {
                     const std::wstring& new_word = candidate->replacement;
                     result_text_ = new_word;
@@ -6269,6 +6284,9 @@ void VietnameseIME::NoteKeyOutcome(
     if (IsModifierKey(wParam)) {
         return;
     }
+    last_key_in_document_ = LastKeyInDocument{
+        pic, wParam == VK_BACK || wParam == VK_DELETE,
+        eaten && IsValidCompositionKey(wParam, engine_.GetInputMethod())};
     // A VNI digit the host types (DigitGoesStraightToApp) is a mark key no
     // longer: it is a digit on the page, after the word, like any other.
     const wchar_t translated = TranslateKey(wParam, lParam);
@@ -6284,6 +6302,14 @@ void VietnameseIME::NoteKeyOutcome(
     } else {
         host_boundary_handed_on_.reset();
     }
+}
+
+bool VietnameseIME::AppendOnlyReconversionAllowed(
+    ITfContext* pic) const noexcept {
+    return vn_ime::AppendOnlyReconversionAllowed(
+        last_key_in_document_ && last_key_in_document_->context == pic,
+        last_key_in_document_ && last_key_in_document_->edited_back,
+        last_key_in_document_ && last_key_in_document_->typed_word);
 }
 
 bool VietnameseIME::HostBoundaryStillInFlight(
