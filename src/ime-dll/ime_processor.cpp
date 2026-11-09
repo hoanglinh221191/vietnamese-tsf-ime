@@ -3701,7 +3701,7 @@ VietnameseIME::VietnameseIME() noexcept
     }
     // See LogUnreliableMarkerEcho.
     synthetic_edit_echo_.marker_unreliable =
-        vn_ime::fake_backspace::IsAndroidEmulatorProcess(host_process_name_);
+        vn_ime::fake_backspace::LosesInjectedKeyMarker(host_process_name_);
 }
 
 VietnameseIME::~VietnameseIME() noexcept {
@@ -7251,7 +7251,27 @@ bool VietnameseIME::IsAndroidEmulatorHost() const {
 // behind the queue, as CorelDRAW's always are. With nothing queued they stay
 // the host's own.
 bool VietnameseIME::IsBehindPacedEmulatorEdit() const {
-    return HasQueuedSyntheticBurst() && IsAndroidEmulatorHost();
+    return HasQueuedSyntheticBurst() && IsPacedRewriteHost();
+}
+
+// IntelliJ, VNI: "kiểm tra gõ thử" came out "kiểm tra g thử", now and then.
+// The log has "go4" sending its Backspace and "õ" in one burst and both coming
+// back to the key sink in order; the Backspace took the o off and the õ never
+// appeared. A Backspace there is an action the IDE runs, and the letter right
+// behind it can go missing while it does. So its rewrites are paced as MuMu's
+// are: the Backspaces go first, the text RewriteBackspaceGapMs() later.
+// Only that gap: nothing showed IntelliJ putting Vietnamese letters and ASCII
+// ones out of order, which is what MuMu's lane gap is for.
+bool VietnameseIME::IsPacedRewriteHost() const {
+    return vn_ime::fake_backspace::PacesRewrites(host_process_name_) ||
+           vn_ime::fake_backspace::PacesRewrites(GetFocusedProcessName());
+}
+
+// MuMu's 60 ms, or the JetBrains 30: IntelliJ kept every letter at 30 and
+// typed noticeably slower at 60.
+DWORD VietnameseIME::RewriteBackspaceGapMs() const noexcept {
+    return IsAndroidEmulatorHost() ? emulator_backspace_gap_ms_
+                                   : jetbrains_backspace_gap_ms_;
 }
 
 // MuMu Player, two reports from a second machine: a Backspace this service had
@@ -7281,8 +7301,8 @@ void VietnameseIME::LogUnreliableMarkerEcho(
 
 bool VietnameseIME::ShouldPaceSyntheticEdit(
     size_t backspace_count) const noexcept {
-    if (backspace_count > 0 && emulator_backspace_gap_ms_ > 0 &&
-        IsAndroidEmulatorHost()) {
+    if (backspace_count > 0 && IsPacedRewriteHost() &&
+        RewriteBackspaceGapMs() > 0) {
         return true;
     }
     if (corel_paced_edit_ == 0 || backspace_count == 0 || !IsCorelDrawApp()) {
@@ -7312,10 +7332,11 @@ UINT VietnameseIME::SyntheticBurstGapMs(
     vn_ime::fake_backspace::EmulatorInputLane next) const noexcept {
     // After Backspaces, and between Vietnamese letters and keys, in either
     // direction. Within one lane things arrive in order.
-    if (IsAndroidEmulatorHost()) {
+    if (IsPacedRewriteHost()) {
         return vn_ime::fake_backspace::EmulatorGapBetween(
             last_burst_lane_, last_burst_had_backspace_, next,
-            emulator_backspace_gap_ms_, emulator_text_gap_ms_);
+            RewriteBackspaceGapMs(),
+            IsAndroidEmulatorHost() ? emulator_text_gap_ms_ : 0);
     }
     return ShouldReplaceBySelection() ? kSyntheticBurstGapMs : 0;
 }
@@ -7487,7 +7508,10 @@ bool VietnameseIME::EnqueuePacedSyntheticEdit(
     // its shape: the alternative is sending this edit past keys the host has
     // not seen yet.
     namespace fb = vn_ime::fake_backspace;
-    const bool emulator = IsAndroidEmulatorHost();
+    // MuMu and the JetBrains IDEs: the Backspaces go first and the text after
+    // a gap (IsPacedRewriteHost). Only MuMu also waits between lanes.
+    const bool emulator = IsPacedRewriteHost();
+    const bool lane_gaps = IsAndroidEmulatorHost();
     // The lane the edit starts in, and whether its text changes lane on the
     // way: then it goes through the queue, which splits it there.
     const fb::EmulatorInputLane first_lane = backspace_count > 0
@@ -7495,7 +7519,7 @@ bool VietnameseIME::EnqueuePacedSyntheticEdit(
         : (chars.empty() ? fb::EmulatorInputLane::None
                          : fb::EmulatorLaneOfChar(chars.front()));
     bool text_changes_lane = false;
-    for (size_t i = 1; emulator && i < chars.size(); ++i) {
+    for (size_t i = 1; lane_gaps && i < chars.size(); ++i) {
         if (fb::EmulatorLaneOfChar(chars[i]) !=
             fb::EmulatorLaneOfChar(chars[i - 1])) {
             text_changes_lane = true;
@@ -7524,8 +7548,8 @@ bool VietnameseIME::EnqueuePacedSyntheticEdit(
             L"Emulator synthetic edit: backspaces=%zu chars=%zu paced=%d queued_before=%d folded=%zu lanes=%d gap_ms=%u/%u",
             backspace_count, chars.length(), pace ? 1 : 0,
             queued_before ? 1 : 0, folded_bursts, text_changes_lane ? 2 : 1,
-            static_cast<unsigned>(emulator_backspace_gap_ms_),
-            static_cast<unsigned>(emulator_text_gap_ms_));
+            static_cast<unsigned>(RewriteBackspaceGapMs()),
+            static_cast<unsigned>(lane_gaps ? emulator_text_gap_ms_ : 0));
     }
     if (!pace) {
         // The caller sends it now, in one go.
@@ -13560,6 +13584,7 @@ void VietnameseIME::ReloadConfig() {
     corel_paced_edit_ = config.corel_paced_edit;
     emulator_backspace_gap_ms_ = config.emulator_backspace_gap_ms;
     emulator_text_gap_ms_ = config.emulator_text_gap_ms;
+    jetbrains_backspace_gap_ms_ = config.jetbrains_backspace_gap_ms;
     composition_underline_ = config.composition_underline;
     config_loaded_ = true;
     enable_vni_numpad_ = config.enable_vni_numpad;

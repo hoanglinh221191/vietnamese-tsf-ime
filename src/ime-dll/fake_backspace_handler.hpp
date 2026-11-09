@@ -36,11 +36,15 @@ bool IsCorelDrawProcess(std::wstring_view process_name) noexcept;
 bool IsPhotoshopProcess(std::wstring_view process_name) noexcept;
 bool IsTerminalProcess(std::wstring_view process_name) noexcept;
 bool IsVisualStudioProcess(std::wstring_view process_name) noexcept;
+bool IsVsCodeFamilyProcess(std::wstring_view process_name) noexcept;
+bool IsJetBrainsIdeProcess(std::wstring_view process_name) noexcept;
 bool IsConsoleProcess(std::wstring_view process_name) noexcept;
 bool IsExcelProcess(std::wstring_view process_name) noexcept;
 bool IsOutlookProcess(std::wstring_view process_name) noexcept;
 bool IsLibreOfficeProcess(std::wstring_view process_name) noexcept;
 bool IsAndroidEmulatorProcess(std::wstring_view process_name) noexcept;
+bool LosesInjectedKeyMarker(std::wstring_view process_name) noexcept;
+bool PacesRewrites(std::wstring_view process_name) noexcept;
 
 bool IsFakeBackspaceTargetApp(
     std::wstring_view host_process,

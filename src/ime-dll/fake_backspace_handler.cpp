@@ -102,7 +102,14 @@ bool IsTerminalProcess(std::wstring_view process_name) noexcept {
            EqualsIgnoreCase(filename, L"ssh.exe") ||
            EqualsIgnoreCase(filename, L"anydesk.exe") ||
            EqualsIgnoreCase(filename, L"pymol.exe") ||
-           EqualsIgnoreCase(filename, L"mintty.exe");
+           EqualsIgnoreCase(filename, L"mintty.exe") ||
+           // Terminals that are not Windows' own, asked for with VS Code's.
+           // WezTerm's window is wezterm-gui.exe; wezterm.exe is the command
+           // that starts it. Tabby is an Electron program.
+           EqualsIgnoreCase(filename, L"wezterm-gui.exe") ||
+           EqualsIgnoreCase(filename, L"wezterm.exe") ||
+           EqualsIgnoreCase(filename, L"alacritty.exe") ||
+           EqualsIgnoreCase(filename, L"tabby.exe");
 }
 
 bool IsVisualStudioProcess(std::wstring_view process_name) noexcept {
@@ -111,6 +118,67 @@ bool IsVisualStudioProcess(std::wstring_view process_name) noexcept {
     }
     std::wstring_view filename = ExtractFileName(process_name);
     return EqualsIgnoreCase(filename, L"devenv.exe");
+}
+
+// VS Code and the editors built from it. Typed with a composition, the word
+// sits under the underline VS Code draws for any composition, whatever line
+// style Neokey hands out; a user asked for it to go, in the editor and in its
+// terminal. Visual Studio is typed with real keys and shows none, so these
+// are now typed the same way. The integrated terminal is the same process.
+bool IsVsCodeFamilyProcess(std::wstring_view process_name) noexcept {
+    if (process_name.empty()) {
+        return false;
+    }
+    const std::wstring_view filename = ExtractFileName(process_name);
+    static constexpr std::wstring_view kNames[] = {
+        L"code.exe",
+        L"code - insiders.exe",
+        L"vscodium.exe",
+        L"cursor.exe",
+        L"windsurf.exe",
+        L"antigravity.exe",
+        L"kiro.exe",
+        L"trae.exe",
+    };
+    return std::any_of(std::begin(kNames), std::end(kNames),
+                       [filename](std::wstring_view name) noexcept {
+                           return EqualsIgnoreCase(filename, name);
+                       });
+}
+
+// The IntelliJ family, Android Studio among it. A Java program, reached
+// through the IMM32 bridge, so it draws its own underline under a composition
+// and the line style Neokey hands out never reaches it; with real keys there
+// is no composition to underline. Its terminal is the same process. Only the
+// 64-bit launchers: the 32-bit ones are gone from current releases, and a
+// bare "studio.exe" or "gateway.exe" could be anybody's.
+bool IsJetBrainsIdeProcess(std::wstring_view process_name) noexcept {
+    if (process_name.empty()) {
+        return false;
+    }
+    const std::wstring_view filename = ExtractFileName(process_name);
+    static constexpr std::wstring_view kNames[] = {
+        L"idea64.exe",
+        L"webstorm64.exe",
+        L"pycharm64.exe",
+        L"phpstorm64.exe",
+        L"clion64.exe",
+        L"goland64.exe",
+        L"rider64.exe",
+        L"rubymine64.exe",
+        L"datagrip64.exe",
+        L"dataspell64.exe",
+        L"rustrover64.exe",
+        L"aqua64.exe",
+        L"writerside64.exe",
+        L"studio64.exe",
+        L"gateway64.exe",
+        L"jetbrains_client64.exe",
+    };
+    return std::any_of(std::begin(kNames), std::end(kNames),
+                       [filename](std::wstring_view name) noexcept {
+                           return EqualsIgnoreCase(filename, name);
+                       });
 }
 
 bool IsConsoleProcess(std::wstring_view process_name) noexcept {
@@ -182,6 +250,28 @@ bool IsAndroidEmulatorProcess(std::wstring_view process_name) noexcept {
            EqualsIgnoreCase(filename, L"nemuplayer.exe");
 }
 
+// Hosts that hand most injected keys back to TSF with the 0xDEADC0DE marker
+// and the odd one without it, so a key that came back marked proves nothing
+// about the next (SyntheticEditEchoState::marker_unreliable). MuMu Player does
+// it with Backspace. So does IntelliJ: typed in VNI, "kiểm tra gõ" came out
+// "kiêểm tra goõ", and in its log each of the two words that came out wrong
+// has one key eaten as the user's Backspace 1-2 ms after the key that sent
+// it - the tone's own Backspace, never delivered. A Java program reaches TSF
+// through the IMM32 bridge, where GetMessageExtraInfo can describe another
+// message than the one being handled.
+bool LosesInjectedKeyMarker(std::wstring_view process_name) noexcept {
+    return IsAndroidEmulatorProcess(process_name) ||
+           IsJetBrainsIdeProcess(process_name);
+}
+
+// Hosts whose rewrites go as their Backspaces first and their text a gap
+// later; see VietnameseIME::IsPacedRewriteHost for IntelliJ. Of these, only
+// the emulator also waits between Vietnamese and ASCII letters.
+bool PacesRewrites(std::wstring_view process_name) noexcept {
+    return IsAndroidEmulatorProcess(process_name) ||
+           IsJetBrainsIdeProcess(process_name);
+}
+
 bool IsFakeBackspaceTargetApp(
     std::wstring_view host_process,
     std::wstring_view focused_process) noexcept {
@@ -191,6 +281,10 @@ bool IsFakeBackspaceTargetApp(
            IsTerminalProcess(focused_process) ||
            IsVisualStudioProcess(host_process) ||
            IsVisualStudioProcess(focused_process) ||
+           IsVsCodeFamilyProcess(host_process) ||
+           IsVsCodeFamilyProcess(focused_process) ||
+           IsJetBrainsIdeProcess(host_process) ||
+           IsJetBrainsIdeProcess(focused_process) ||
            IsConsoleProcess(host_process) ||
            IsConsoleProcess(focused_process) ||
            IsCorelDrawProcess(host_process) ||

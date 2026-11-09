@@ -327,9 +327,10 @@ struct SyntheticEditEchoState {
     // not need the guard, so it is never consulted again.
     bool marker_confirmed = false;
     // Set for a host known to keep the marker on most injected keys and lose it
-    // on the odd one. MuMu Player does that with Backspace: a key that came
-    // back marked proves nothing about the next, so the marker never confirms
-    // and every injected key - marked or not - is counted off as it returns.
+    // on the odd one. MuMu Player and IntelliJ do that with Backspace: a key
+    // that came back marked proves nothing about the next, so the marker never
+    // confirms and every injected key - marked or not - is counted off as it
+    // returns. See fake_backspace::LosesInjectedKeyMarker.
     bool marker_unreliable = false;
     // Identity of the keystroke that last drained the echo.
     bool has_last_consumed = false;

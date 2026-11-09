@@ -8520,6 +8520,12 @@ void test_reach_back_and_closed_diphthongs() {
                 "A mistyped gap cannot stall typing for a minute");
     assert_true(vn_ime::IMEConfig{}.emulator_text_gap_ms == 25,
                 "A change between Vietnamese letters and keys waits 25 ms in an emulator");
+    // IntelliJ kept every letter at 30 ms and typed slower at 60.
+    assert_true(vn_ime::IMEConfig{}.jetbrains_backspace_gap_ms == 30,
+                "A JetBrains rewrite's text waits 30 ms behind its Backspaces");
+    assert_true(vn_ime::IMEConfig{}.emulator_backspace_gap_ms !=
+                    vn_ime::IMEConfig{}.jetbrains_backspace_gap_ms,
+                "The JetBrains wait is its own, not MuMu's");
     // What it sends while Alt is still held: a masking key, then Alt let go,
     // so the host opens no menu and nothing sent after arrives as a shortcut.
     {
@@ -10837,12 +10843,80 @@ void test_fake_backspace_and_coreldraw_compatibility() {
     assert_true(vn_ime::fake_backspace::IsTerminalProcess(L"pwsh.exe"), "Detects pwsh.exe");
     assert_true(vn_ime::fake_backspace::IsTerminalProcess(L"cmd.exe"), "Detects cmd.exe");
     assert_true(vn_ime::fake_backspace::IsTerminalProcess(L"anydesk.exe"), "Detects anydesk.exe");
+    for (const wchar_t* terminal : {L"wezterm-gui.exe", L"WezTerm.exe", L"alacritty.exe",
+                                    L"Tabby.exe",
+                                    L"C:\\Program Files\\WezTerm\\wezterm-gui.exe"}) {
+        assert_true(vn_ime::fake_backspace::IsTerminalProcess(terminal) &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(terminal, L""),
+                    "WezTerm, Alacritty and Tabby take the synthetic-key path");
+    }
 
     // General Fake Backspace target detection
     assert_true(vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"coreldrw.exe", L""), "CorelDRAW host uses fake backspace");
     assert_true(vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"", L"CorelDRW.exe"), "Focused CorelDRAW process uses fake backspace");
     assert_true(vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"windowsterminal.exe", L""), "Target app for terminal");
     assert_true(vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"devenv.exe", L""), "Target app for Visual Studio");
+    // VS Code, its forks and the JetBrains IDEs draw their own underline under
+    // a composition, so they are typed with real keys, as Visual Studio is.
+    for (const wchar_t* editor : {L"Code.exe", L"Code - Insiders.exe", L"VSCodium.exe",
+                                  L"Cursor.exe", L"Windsurf.exe", L"Antigravity.exe",
+                                  L"C:\\Users\\me\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"}) {
+        assert_true(vn_ime::fake_backspace::IsVsCodeFamilyProcess(editor) &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(editor, L"") &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"", editor),
+                    "VS Code and its forks take the synthetic-key path");
+    }
+    for (const wchar_t* ide : {L"idea64.exe", L"WebStorm64.exe", L"pycharm64.exe",
+                               L"rider64.exe", L"studio64.exe",
+                               L"C:\\Program Files\\JetBrains\\IntelliJ IDEA 2026.2\\bin\\idea64.exe"}) {
+        assert_true(vn_ime::fake_backspace::IsJetBrainsIdeProcess(ide) &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(ide, L"") &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"", ide),
+                    "JetBrains IDEs take the synthetic-key path");
+        // IntelliJ hands the odd injected Backspace back without the marker:
+        // "kiểm tra gõ" came out "kiêểm tra goõ". Its keys are counted off
+        // as they return, as MuMu's are.
+        assert_true(vn_ime::fake_backspace::LosesInjectedKeyMarker(ide),
+                    "JetBrains IDEs never trust the injected-key marker");
+        // And the letter right behind a Backspace could go missing: "go4"
+        // came out "g". Its rewrites send the Backspaces first, the text later.
+        assert_true(vn_ime::fake_backspace::PacesRewrites(ide) &&
+                        !vn_ime::fake_backspace::IsAndroidEmulatorProcess(ide),
+                    "JetBrains IDEs pace their rewrites, without MuMu's lane gap");
+    }
+    {
+        namespace fb = vn_ime::fake_backspace;
+        // The gaps IntelliJ is paced with: the Backspace gap, and no lane gap
+        // (it is passed 0), so letters of either kind follow at once.
+        assert_true(fb::EmulatorGapBetween(fb::EmulatorInputLane::Key, true,
+                                           fb::EmulatorInputLane::Text, 30, 0) == 30,
+                    "IntelliJ: the text waits out the Backspace gap");
+        assert_true(fb::EmulatorGapBetween(fb::EmulatorInputLane::Text, false,
+                                           fb::EmulatorInputLane::Key, 30, 0) == 0 &&
+                        fb::EmulatorGapBetween(fb::EmulatorInputLane::Key, false,
+                                               fb::EmulatorInputLane::Text, 30, 0) == 0,
+                    "IntelliJ: no wait between Vietnamese and ASCII letters");
+    }
+    assert_true(vn_ime::fake_backspace::PacesRewrites(L"MuMuNxDevice.exe"),
+                "MuMu still paces its rewrites");
+    for (const wchar_t* unpaced : {L"code.exe", L"devenv.exe", L"wezterm-gui.exe",
+                                   L"notepad.exe", L""}) {
+        assert_true(!vn_ime::fake_backspace::PacesRewrites(unpaced),
+                    "Other hosts get a rewrite in one burst, as before");
+    }
+    assert_true(vn_ime::fake_backspace::LosesInjectedKeyMarker(L"MuMuNxDevice.exe"),
+                "MuMu still never trusts the marker");
+    for (const wchar_t* trusted : {L"code.exe", L"devenv.exe", L"windowsterminal.exe",
+                                   L"notepad.exe", L""}) {
+        assert_true(!vn_ime::fake_backspace::LosesInjectedKeyMarker(trusted),
+                    "Hosts that keep the marker are left to it");
+    }
+    assert_true(!vn_ime::fake_backspace::IsVsCodeFamilyProcess(L"codex.exe") &&
+                    !vn_ime::fake_backspace::IsVsCodeFamilyProcess(L"vscode-helper.exe") &&
+                    !vn_ime::fake_backspace::IsJetBrainsIdeProcess(L"studio.exe") &&
+                    !vn_ime::fake_backspace::IsJetBrainsIdeProcess(L"gateway.exe") &&
+                    !vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"codex.exe", L"rstudio.exe"),
+                "Only those exact names: not codex.exe, not a bare studio.exe or gateway.exe");
     assert_true(!vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"notepad.exe", L"notepad.exe"), "Notepad is not fake backspace target");
     assert_true(vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"olk.exe", L""), "olk.exe host uses fake backspace");
     assert_true(vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"", L"olk.exe"), "Focused olk.exe uses fake backspace");

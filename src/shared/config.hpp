@@ -169,6 +169,9 @@ struct IMEConfig {
     // Vietnamese letters and keys. 0 sends them together. See
     // REG_VAL_EMULATOR_TEXT_GAP_MS.
     DWORD emulator_text_gap_ms = 25;
+    // Milliseconds a JetBrains IDE gets between a rewrite's Backspaces and its
+    // text. 0 sends both at once. See REG_VAL_JETBRAINS_BACKSPACE_GAP_MS.
+    DWORD jetbrains_backspace_gap_ms = 30;
     // Underline under the composing word: 0 = none, 1 = dotted, 2 = solid.
     DWORD composition_underline = 0;
     // Ask GitHub every couple of days whether there is a newer release. On by
@@ -775,6 +778,14 @@ inline DWORD ClampEmulatorBackspaceGapMs(DWORD value) noexcept {
 // registry like that one, within the same bound.
 inline constexpr const wchar_t* REG_VAL_EMULATOR_TEXT_GAP_MS =
     L"EmulatorTextGapMs";
+// The same pacing for the JetBrains IDEs, where the letter right behind an
+// injected Backspace could go missing: "gõ" came out "g", now and then
+// (VietnameseIME::IsPacedRewriteHost). Its own value because the two hosts
+// want different waits: IntelliJ kept every letter at 30 ms and typed
+// noticeably slower at MuMu's 60. Tuned from the registry within the same
+// bound, kMaxEmulatorBackspaceGapMs.
+inline constexpr const wchar_t* REG_VAL_JETBRAINS_BACKSPACE_GAP_MS =
+    L"JetBrainsBackspaceGapMs";
 // Line style TSF hosts draw under the word still being composed (the
 // TF_DISPLAYATTRIBUTE Neokey hands out for GUID_PROP_ATTRIBUTE): 0 = no
 // underline (default), 1 = dotted (TF_LS_DOT, the old behaviour), 2 = solid.
@@ -3048,6 +3059,11 @@ inline IMEConfig LoadConfigFromRegistry() {
             config.emulator_text_gap_ms =
                 ClampEmulatorBackspaceGapMs(*emulator_text_gap);
         }
+        if (const std::optional<DWORD> jetbrains_gap = ReadRegistryDword(
+                hKey, REG_VAL_JETBRAINS_BACKSPACE_GAP_MS)) {
+            config.jetbrains_backspace_gap_ms =
+                ClampEmulatorBackspaceGapMs(*jetbrains_gap);
+        }
         DWORD dwCompositionUnderline = 0;
         dwSize = sizeof(DWORD);
         if (RegQueryValueExW(hKey, REG_VAL_COMPOSITION_UNDERLINE, nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwCompositionUnderline), &dwSize) == ERROR_SUCCESS &&
@@ -3334,6 +3350,10 @@ inline bool SaveConfigToRegistry(
                   hKey, REG_VAL_EMULATOR_TEXT_GAP_MS,
                   ClampEmulatorBackspaceGapMs(
                       config.emulator_text_gap_ms)) && success;
+    success = WriteRegistryDwordValue(
+                  hKey, REG_VAL_JETBRAINS_BACKSPACE_GAP_MS,
+                  ClampEmulatorBackspaceGapMs(
+                      config.jetbrains_backspace_gap_ms)) && success;
     success = WriteRegistryDwordValue(
                   hKey, REG_VAL_COMPOSITION_UNDERLINE, config.composition_underline) && success;
 

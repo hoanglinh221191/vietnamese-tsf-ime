@@ -634,8 +634,11 @@ private:
     bool IsCorelDrawApp() const;
     // MuMu Player's emulator window; its rewrites are paced.
     bool IsAndroidEmulatorHost() const;
-    // An emulator rewrite is still waiting in the paced queue, so a key the
-    // host would act on by itself has to be replayed behind it.
+    // A host whose rewrites send their Backspaces first and their text a gap
+    // later: MuMu and the JetBrains IDEs.
+    bool IsPacedRewriteHost() const;
+    // A paced rewrite is still waiting in the queue, so a key the host would
+    // act on by itself has to be replayed behind it.
     bool IsBehindPacedEmulatorEdit() const;
     void LogUnreliableMarkerEcho(
         WPARAM wParam, ULONG_PTR extra_info, bool counted) const;
@@ -815,6 +818,10 @@ private:
     DWORD corel_paced_edit_ = 1;
     // See REG_VAL_EMULATOR_BACKSPACE_GAP_MS.
     DWORD emulator_backspace_gap_ms_ = 60;
+    // See REG_VAL_JETBRAINS_BACKSPACE_GAP_MS.
+    DWORD jetbrains_backspace_gap_ms_ = 30;
+    // The wait between a paced rewrite's Backspaces and its text in this host.
+    DWORD RewriteBackspaceGapMs() const noexcept;
     // See REG_VAL_COMPOSITION_UNDERLINE. Read through
     // ResolveCompositionUnderline(): ITfDisplayAttributeMgr may CoCreate a
     // provider instance that never goes through Activate/ReloadConfig.
