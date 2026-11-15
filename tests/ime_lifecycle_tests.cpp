@@ -1,0 +1,828 @@
+// Integration regressions for the real TSF service. Only operating-system,
+// configuration and tray boundaries are substituted; edit sessions and focus
+// callbacks execute the shipping implementation below.
+#include <windows.h>
+#include <msctf.h>
+#include <inputscope.h>
+#include <uiautomation.h>
+#include <commctrl.h>
+#include <richedit.h>
+#include <atomic>
+#include <unordered_map>
+#include <string>
+#include <vector>
+#include <functional>
+#include <memory>
+#include <cstdio>
+#include <cwchar>
+#include "com_ptr.hpp"
+#include "class_factory.hpp"
+#include "engine.hpp"
+#include "commit_undo.hpp"
+#include "commit_transform.hpp"
+#include "browser_interaction.hpp"
+#include "config.hpp"
+#include "tray_ipc.hpp"
+#include "hotkey_toggle_state.hpp"
+#include "direct_app_mode.hpp"
+#include "shorthand_reload.hpp"
+#include "shorthand_template.hpp"
+#include "word_inline_policy.hpp"
+#include "fake_backspace_handler.hpp"
+#include "auto_capitalize_context.hpp"
+#include "logger.hpp"
+
+// Include implementation in this TU: MSVC encodes method accessibility in its
+// symbol names, so exposing fields in only the test TU would not link safely.
+#define private public
+#include "ime_processor.hpp"
+#undef private
+
+namespace fixture {
+inline vn_ime::IMEConfig config;
+inline ULONGLONG tick = 10000;
+inline ULONGLONG revision = 1;
+inline bool foreground = true;
+inline bool foreground_thread_matches = true;
+inline bool packaged = true;
+inline bool tray_available = true;
+inline bool query_available = true;
+inline bool save_succeeds = true;
+inline bool secure_desktop = false;
+inline unsigned restore_requests = 0;
+inline unsigned save_requests = 0;
+inline unsigned input_requests = 0;
+inline unsigned message_requests = 0;
+inline unsigned total_input_or_message_requests = 0;
+inline std::wstring process_name = L"chatgpt.exe";
+inline std::wstring window_class = L"LifecycleTestControl";
+
+void Reset() {
+    config = {};
+    config.enable_log = false;
+    config.enable_shorthand = false;
+    config.enable_english_restore_hotkey = false;
+    tick = 10000;
+    revision = 1;
+    foreground = foreground_thread_matches = true;
+    packaged = tray_available = query_available = save_succeeds = true;
+    secure_desktop = false;
+    restore_requests = save_requests = input_requests = message_requests = 0;
+    process_name = L"chatgpt.exe";
+    window_class = L"LifecycleTestControl";
+}
+
+// The executable creates no windows, so GetFocus on its own thread is null;
+// foreground fallbacks below supply the complete simulated desktop identity.
+HWND WINAPI GetForegroundWindow() {
+    return reinterpret_cast<HWND>(static_cast<ULONG_PTR>(foreground ? 1 : 2));
+}
+DWORD WINAPI GetWindowThreadProcessId(HWND window, LPDWORD process) {
+    if (process) *process = window == reinterpret_cast<HWND>(2)
+        ? ::GetCurrentProcessId() + 1 : ::GetCurrentProcessId();
+    return ::GetCurrentThreadId() + (foreground_thread_matches ? 0 : 1);
+}
+BOOL WINAPI GetGUIThreadInfo(DWORD, PGUITHREADINFO info) {
+    info->hwndFocus = info->hwndActive = GetForegroundWindow();
+    return TRUE;
+}
+int WINAPI GetClassNameW(HWND, LPWSTR output, int size) {
+    wcsncpy_s(output, size, window_class.c_str(), _TRUNCATE);
+    return static_cast<int>(wcslen(output));
+}
+HWND WINAPI GetParent(HWND) { return nullptr; }
+HWND WINAPI GetAncestor(HWND window, UINT) { return window; }
+SHORT WINAPI GetKeyState(int) { return 0; }
+SHORT WINAPI GetAsyncKeyState(int) { return 0; }
+BOOL WINAPI GetKeyboardState(PBYTE state) { ZeroMemory(state, 256); return TRUE; }
+HKL WINAPI GetKeyboardLayout(DWORD) { return reinterpret_cast<HKL>(0x04090409); }
+int WINAPI ToUnicodeEx(UINT key, UINT, const BYTE*, LPWSTR output, int size, UINT, HKL) {
+    if (size < 1) return 0;
+    if (key >= 'A' && key <= 'Z') { output[0] = static_cast<wchar_t>(key + 32); return 1; }
+    if (key >= '0' && key <= '9') { output[0] = static_cast<wchar_t>(key); return 1; }
+    return 0;
+}
+LPARAM WINAPI GetMessageExtraInfo() { return 0; }
+ULONGLONG WINAPI GetTickCount64() { return tick; }
+DWORD WINAPI GetModuleFileNameW(HMODULE, LPWSTR output, DWORD size) {
+    const std::wstring path = L"C:\\NeokeyLifecycleTests\\" + process_name;
+    wcsncpy_s(output, size, path.c_str(), _TRUNCATE);
+    return static_cast<DWORD>(wcslen(output));
+}
+HANDLE WINAPI OpenProcess(DWORD, BOOL, DWORD) { return reinterpret_cast<HANDLE>(3); }
+BOOL WINAPI CloseHandle(HANDLE) { return TRUE; }
+BOOL WINAPI QueryFullProcessImageNameW(HANDLE, DWORD, LPWSTR output, PDWORD size) {
+    *size = GetModuleFileNameW(nullptr, output, *size); return TRUE;
+}
+HHOOK WINAPI SetWindowsHookExW(int, HOOKPROC, HINSTANCE, DWORD) { return nullptr; }
+BOOL WINAPI UnhookWindowsHookEx(HHOOK) { return TRUE; }
+HANDLE WINAPI CreateEventW(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) { return nullptr; }
+HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD) { return nullptr; }
+HRESULT WINAPI CoCreateInstance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID* output) {
+    *output = nullptr; return E_NOINTERFACE;
+}
+UINT WINAPI SendInput(UINT, LPINPUT, int) { ++input_requests; ++total_input_or_message_requests; return 0; }
+BOOL WINAPI PostMessageW(HWND, UINT, WPARAM, LPARAM) { ++message_requests; ++total_input_or_message_requests; return FALSE; }
+UINT_PTR WINAPI SetTimer(HWND, UINT_PTR, UINT, TIMERPROC) { return 0; }
+BOOL WINAPI KillTimer(HWND, UINT_PTR) { return TRUE; }
+}
+
+namespace vn_ime {
+IMEConfig LifecycleLoadConfig() { return fixture::config; }
+bool LifecycleSaveConfig(const IMEConfig& value) {
+    ++fixture::save_requests;
+    if (!fixture::save_succeeds) return false;
+    fixture::config = value; ++fixture::revision; return true;
+}
+std::optional<ULONGLONG> LifecycleConfigRevision() { return fixture::revision; }
+std::wstring LifecycleShorthandPath(HINSTANCE = nullptr) { return {}; }
+}
+namespace vn_ime::logger {
+void Initialize() {}
+void Shutdown() {}
+void Log(Level, std::wstring_view) {}
+void LogFormat(Level, const wchar_t*, ...) {}
+bool IsSecureDesktop() { return fixture::secure_desktop; }
+bool IsAppContainer() { return false; }
+void SetEnabled(bool) {}
+bool IsEnabled() { return false; }
+}
+namespace vn_ime::tray_ipc {
+bool IsPackagedProcess() noexcept { return fixture::packaged; }
+bool BuildConfigRequest(RequestKind kind, std::wstring_view process,
+                        std::wstring_view path, ConfigRequest& out) noexcept {
+    out.kind = static_cast<uint32_t>(kind);
+    wcsncpy_s(out.process_name, process.data(), _TRUNCATE);
+    wcsncpy_s(out.process_path, path.data(), _TRUNCATE);
+    return true;
+}
+bool SendConfigRequest(const ConfigRequest& request) noexcept {
+    if (request.kind == static_cast<uint32_t>(RequestKind::RestoreAutomatic)) {
+        ++fixture::restore_requests;
+        if (!fixture::tray_available) return false;
+        // The actual server policy is retained; an acknowledged no-op must
+        // never turn a Manual Off rule on.
+        RestoreAutomaticAppInputProfileOnActivate(
+            fixture::config, request.process_name);
+    }
+    return fixture::tray_available;
+}
+std::optional<ResolvedAppInputProfile> QueryInputProfile(std::wstring_view process) noexcept {
+    if (!fixture::query_available) return std::nullopt;
+    return ResolveEffectiveAppInputProfile(
+        fixture::config.enable_app_input_profiles,
+        fixture::config.app_input_profiles, process,
+        fixture::config.typing_mode == 0, fixture::config.input_method);
+}
+std::optional<ResolvedAppInputProfile> QueryInputProfileFromWindow(HWND, std::wstring_view process) noexcept {
+    return QueryInputProfile(process);
+}
+}
+
+#define GetForegroundWindow fixture::GetForegroundWindow
+#define GetWindowThreadProcessId fixture::GetWindowThreadProcessId
+#define GetGUIThreadInfo fixture::GetGUIThreadInfo
+#define GetClassNameW fixture::GetClassNameW
+#define GetParent fixture::GetParent
+#define GetAncestor fixture::GetAncestor
+#define GetKeyState fixture::GetKeyState
+#define GetAsyncKeyState fixture::GetAsyncKeyState
+#define GetKeyboardState fixture::GetKeyboardState
+#define GetKeyboardLayout fixture::GetKeyboardLayout
+#define ToUnicodeEx fixture::ToUnicodeEx
+#define GetMessageExtraInfo fixture::GetMessageExtraInfo
+#define GetTickCount64 fixture::GetTickCount64
+#define GetModuleFileNameW fixture::GetModuleFileNameW
+#define OpenProcess fixture::OpenProcess
+#define CloseHandle fixture::CloseHandle
+#define QueryFullProcessImageNameW fixture::QueryFullProcessImageNameW
+#define SetWindowsHookExW fixture::SetWindowsHookExW
+#define UnhookWindowsHookEx fixture::UnhookWindowsHookEx
+#define CreateEventW fixture::CreateEventW
+#define CreateThread fixture::CreateThread
+#define CoCreateInstance fixture::CoCreateInstance
+#define SendInput fixture::SendInput
+#define PostMessageW fixture::PostMessageW
+#define SetTimer fixture::SetTimer
+#define KillTimer fixture::KillTimer
+#define LoadConfigFromRegistry LifecycleLoadConfig
+#define SaveConfigToRegistry LifecycleSaveConfig
+#define ReadConfigRevision LifecycleConfigRevision
+#define GetShorthandFilePath LifecycleShorthandPath
+#include "ime_processor.cpp"
+#include "fake_backspace_handler.cpp"
+#undef GetForegroundWindow
+#undef GetWindowThreadProcessId
+#undef GetGUIThreadInfo
+#undef GetClassNameW
+#undef GetParent
+#undef GetAncestor
+#undef GetKeyState
+#undef GetAsyncKeyState
+#undef GetKeyboardState
+#undef GetKeyboardLayout
+#undef ToUnicodeEx
+#undef GetMessageExtraInfo
+#undef GetTickCount64
+#undef GetModuleFileNameW
+#undef OpenProcess
+#undef CloseHandle
+#undef QueryFullProcessImageNameW
+#undef SetWindowsHookExW
+#undef UnhookWindowsHookEx
+#undef CreateEventW
+#undef CreateThread
+#undef CoCreateInstance
+#undef SendInput
+#undef PostMessageW
+#undef SetTimer
+#undef KillTimer
+#undef LoadConfigFromRegistry
+#undef SaveConfigToRegistry
+#undef ReadConfigRevision
+#undef GetShorthandFilePath
+
+HINSTANCE g_hInst = nullptr;
+
+namespace {
+unsigned passed = 0;
+unsigned failed = 0;
+void Expect(bool condition, const char* message) {
+    if (condition) ++passed;
+    else { ++failed; std::printf("FAIL: %s\n", message); }
+}
+
+// Mock objects live on the fixture's stack. Their COM references are counted
+// and deferred sessions own real AddRefs until execution/cancellation.
+#define MOCK_REFS \
+    ULONG refs = 1; \
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; } \
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+
+struct Scope final : ITfInputScope {
+    MOCK_REFS
+    InputScope value;
+    explicit Scope(InputScope scope) : value(scope) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfInputScope) return E_NOINTERFACE;
+        *output = static_cast<ITfInputScope*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetInputScopes(InputScope** output, UINT* count) override {
+        *output = static_cast<InputScope*>(CoTaskMemAlloc(sizeof(InputScope)));
+        if (!*output) return E_OUTOFMEMORY;
+        **output = value; *count = 1; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPhrase(BSTR**, UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetRegularExpression(BSTR*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetSRGS(BSTR*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetXML(BSTR*) override { return E_NOTIMPL; }
+};
+
+struct ScopeProperty final : ITfReadOnlyProperty {
+    MOCK_REFS
+    Scope scope;
+    bool fail_value = false;
+    std::function<void()> on_read;
+    explicit ScopeProperty(InputScope value) : scope(value) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfReadOnlyProperty) return E_NOINTERFACE;
+        *output = static_cast<ITfReadOnlyProperty*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetType(GUID*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumRanges(TfEditCookie, IEnumTfRanges**, ITfRange*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetValue(TfEditCookie, ITfRange*, VARIANT* output) override {
+        VariantInit(output);
+        if (fail_value) return E_FAIL;
+        if (on_read) {
+            auto callback = std::move(on_read);
+            on_read = {};
+            callback();
+        }
+        output->vt = VT_UNKNOWN; output->punkVal = &scope; scope.AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetContext(ITfContext**) override { return E_NOTIMPL; }
+};
+
+struct Range final : ITfRange {
+    MOCK_REFS
+    ITfContext* owner = nullptr;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfRange) return E_NOINTERFACE;
+        *output = static_cast<ITfRange*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetText(TfEditCookie, DWORD, WCHAR*, ULONG, ULONG* count) override { *count = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetText(TfEditCookie, DWORD, const WCHAR*, LONG) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFormattedText(TfEditCookie, IDataObject**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetEmbedded(TfEditCookie, REFGUID, REFIID, IUnknown**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE InsertEmbedded(TfEditCookie, DWORD, IDataObject*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie, LONG, LONG* moved, const TF_HALTCOND*) override { *moved = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie, LONG, LONG* moved, const TF_HALTCOND*) override { *moved = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE ShiftStartToRange(TfEditCookie, ITfRange*, TfAnchor) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ShiftEndToRange(TfEditCookie, ITfRange*, TfAnchor) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ShiftStartRegion(TfEditCookie, TfShiftDir, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShiftEndRegion(TfEditCookie, TfShiftDir, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE IsEmpty(TfEditCookie, BOOL* empty) override { *empty = TRUE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie, TfAnchor) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE IsEqualStart(TfEditCookie, ITfRange* other, TfAnchor, BOOL* equal) override { *equal = other == this; return S_OK; }
+    HRESULT STDMETHODCALLTYPE IsEqualEnd(TfEditCookie, ITfRange* other, TfAnchor, BOOL* equal) override { *equal = other == this; return S_OK; }
+    HRESULT STDMETHODCALLTYPE CompareStart(TfEditCookie, ITfRange*, TfAnchor, LONG* result) override { *result = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE CompareEnd(TfEditCookie, ITfRange*, TfAnchor, LONG* result) override { *result = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE AdjustForInsert(TfEditCookie, ULONG, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetGravity(TfGravity*, TfGravity*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetGravity(TfEditCookie, TfGravity, TfGravity) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Clone(ITfRange** output) override { *output = this; AddRef(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetContext(ITfContext** output) override { *output = owner; if (owner) owner->AddRef(); return owner ? S_OK : E_FAIL; }
+};
+
+struct Context final : ITfContext {
+    MOCK_REFS
+    ScopeProperty property;
+    Range range;
+    bool refuse_sync = false;
+    bool refuse_async = false;
+    bool fail_property = false;
+    HRESULT property_result = S_OK;
+    bool defer_sync = false;
+    unsigned reads = 0;
+    std::vector<vn_ime::ComPtr<ITfEditSession>> queued;
+    explicit Context(InputScope scope = IS_DEFAULT) : property(scope) { range.owner = this; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfContext) return E_NOINTERFACE;
+        *output = static_cast<ITfContext*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId, ITfEditSession* session, DWORD flags, HRESULT* result) override {
+        ++reads;
+        if (((flags & TF_ES_SYNC) && refuse_sync) || (!(flags & TF_ES_SYNC) && refuse_async)) {
+            *result = TF_E_LOCKED; return S_OK;
+        }
+        if (!(flags & TF_ES_SYNC) || defer_sync) {
+            queued.emplace_back(session); *result = TF_S_ASYNC; return S_OK;
+        }
+        *result = session->DoEditSession(1); return S_OK;
+    }
+    void RunQueued() {
+        auto ready = std::move(queued);
+        queued.clear();
+        for (auto& session : ready) session->DoEditSession(1);
+    }
+    HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId, BOOL* value) override { *value = FALSE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG count, TF_SELECTION* selection, ULONG* fetched) override {
+        *fetched = count ? 1 : 0;
+        if (count) { selection->range = &range; range.AddRef(); selection->style = {TF_AE_NONE, FALSE}; }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetSelection(TfEditCookie, ULONG, const TF_SELECTION*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetStart(TfEditCookie, ITfRange** output) override { *output = &range; range.AddRef(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetEnd(TfEditCookie ec, ITfRange** output) override { return GetStart(ec, output); }
+    HRESULT STDMETHODCALLTYPE GetActiveView(ITfContextView** output) override { *output = nullptr; return E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE EnumViews(IEnumTfContextViews**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) override { *status = {}; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetProperty(REFGUID, ITfProperty** output) override { *output = nullptr; return E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE GetAppProperty(REFGUID, ITfReadOnlyProperty** output) override {
+        *output = nullptr; if (fail_property) return E_FAIL;
+        if (FAILED(property_result)) return property_result;
+        *output = &property; property.AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE TrackProperties(const GUID**, ULONG, const GUID**, ULONG, ITfReadOnlyProperty**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumProperties(IEnumTfProperties**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDocumentMgr(ITfDocumentMgr** output) override { *output = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateRangeBackup(TfEditCookie, ITfRange*, ITfRangeBackup**) override { return E_NOTIMPL; }
+};
+
+struct Document final : ITfDocumentMgr {
+    MOCK_REFS
+    Context* context;
+    explicit Document(Context& top) : context(&top) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfDocumentMgr) return E_NOINTERFACE;
+        *output = static_cast<ITfDocumentMgr*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CreateContext(TfClientId, DWORD, IUnknown*, ITfContext**, TfEditCookie*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Push(ITfContext*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Pop(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetTop(ITfContext** output) override { *output = context; context->AddRef(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetBase(ITfContext** output) override { return GetTop(output); }
+    HRESULT STDMETHODCALLTYPE EnumContexts(IEnumTfContexts**) override { return E_NOTIMPL; }
+};
+
+struct Composition final : ITfComposition {
+    MOCK_REFS
+    Range& range;
+    explicit Composition(Range& value) : range(value) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfComposition) return E_NOINTERFACE;
+        *output = static_cast<ITfComposition*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetRange(ITfRange** output) override { *output = &range; range.AddRef(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EndComposition(TfEditCookie) override { return S_OK; }
+};
+
+struct ThreadManager final : ITfThreadMgr, ITfSource, ITfKeystrokeMgr {
+    MOCK_REFS
+    DWORD next_cookie = 1;
+    std::unordered_map<DWORD, vn_ime::ComPtr<IUnknown>> sinks;
+    vn_ime::ComPtr<ITfKeyEventSink> key_sink;
+    Document* focused_document = nullptr;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id == IID_IUnknown || id == IID_ITfThreadMgr) *output = static_cast<ITfThreadMgr*>(this);
+        else if (id == IID_ITfSource) *output = static_cast<ITfSource*>(this);
+        else if (id == IID_ITfKeystrokeMgr) *output = static_cast<ITfKeystrokeMgr*>(this);
+        else return E_NOINTERFACE;
+        AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Activate(TfClientId* client) override { *client = 1; return S_OK; }
+    HRESULT STDMETHODCALLTYPE Deactivate() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE CreateDocumentMgr(ITfDocumentMgr**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumDocumentMgrs(IEnumTfDocumentMgrs**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFocus(ITfDocumentMgr** output) override {
+        *output = focused_document; if (*output) (*output)->AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetFocus(ITfDocumentMgr*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE AssociateFocus(HWND, ITfDocumentMgr*, ITfDocumentMgr**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE IsThreadFocus(BOOL* value) override { *value = fixture::foreground; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetFunctionProvider(REFCLSID, ITfFunctionProvider**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFunctionProviders(IEnumTfFunctionProviders**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetGlobalCompartment(ITfCompartmentMgr**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE AdviseSink(REFIID, IUnknown* sink, DWORD* cookie) override {
+        *cookie = next_cookie++; sinks.emplace(*cookie, vn_ime::ComPtr<IUnknown>(sink)); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnadviseSink(DWORD cookie) override { sinks.erase(cookie); return S_OK; }
+    HRESULT STDMETHODCALLTYPE AdviseKeyEventSink(TfClientId, ITfKeyEventSink* sink, BOOL) override {
+        key_sink = vn_ime::ComPtr<ITfKeyEventSink>(sink); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnadviseKeyEventSink(TfClientId) override { key_sink.Reset(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetForeground(CLSID*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE TestKeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE TestKeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE KeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE KeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPreservedKey(ITfContext*, const TF_PRESERVEDKEY*, GUID*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE IsPreservedKey(REFGUID, const TF_PRESERVEDKEY*, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE PreserveKey(TfClientId, REFGUID, const TF_PRESERVEDKEY*, const WCHAR*, ULONG) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE UnpreserveKey(REFGUID, const TF_PRESERVEDKEY*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetPreservedKeyDescription(REFGUID, const WCHAR*, ULONG) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPreservedKeyDescription(REFGUID, BSTR*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SimulatePreservedKey(ITfContext*, REFGUID, BOOL*) override { return E_NOTIMPL; }
+};
+
+struct ImeOwner {
+    vn_ime::VietnameseIME* value = new vn_ime::VietnameseIME;
+    ImeOwner() { value->enable_english_restore_hotkey_ = false; }
+    ~ImeOwner() { value->Deactivate(); value->Release(); }
+    vn_ime::VietnameseIME* operator->() const { return value; }
+};
+
+void TestScopeFixture() {
+    fixture::Reset();
+    Context number(IS_NUMBER);
+    ImeOwner ime;
+    ime->OnPushContext(&number);
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&number),
+           "numeric scope read is accepted");
+    Expect(ime->is_plain_keys_field_, "numeric scope read through real CheckPassword edit session");
+    Expect(!ime->is_password_field_, "numeric scope is not password scope");
+    Expect(fixture::input_requests == 0 && fixture::message_requests == 0,
+           "scope inspection never sends input or window messages");
+}
+
+void TestPoppedRestrictiveScope() {
+    for (const InputScope scope : {IS_NUMBER, IS_PASSWORD}) {
+        fixture::Reset();
+        Context old(scope), current;
+        ImeOwner ime;
+        ime->OnPushContext(&old);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&old), "restrictive scope is read");
+        Expect(ime->is_password_field_ || ime->is_plain_keys_field_, "old context is restrictive");
+        ime->OnPopContext(&old);
+        Expect(!ime->is_password_field_ && !ime->is_plain_keys_field_, "pop clears old password and plain flags");
+        Expect(ime->input_scope_check_pending_ && ime->IsSecureInputContext(), "popped scope remains unknown and fail closed");
+        Expect(ime->EnsureInputScopeForKey(&current, 'A', true), "standalone first letter refreshes new context");
+        Expect(!ime->input_scope_check_pending_ && !ime->IsSecureInputContext(), "ordinary field recovers after pop without restart");
+    }
+}
+
+void TestLateScopeRead() {
+    for (const auto scopes : {std::pair{IS_NUMBER, IS_DEFAULT},
+                             std::pair{IS_PASSWORD, IS_DEFAULT},
+                             std::pair{IS_DEFAULT, IS_PASSWORD}}) {
+        fixture::Reset();
+        Context old(scopes.first), current(scopes.second);
+        ImeOwner ime;
+        ime->MarkInputScopeCheckPending(&old);
+        vn_ime::ComPtr<vn_ime::EditSession> delayed;
+        delayed.Attach(new vn_ime::EditSession(ime.value, &old, vn_ime::EditAction::CheckPassword));
+        HRESULT result = E_FAIL;
+        old.RequestEditSession(1, delayed.Get(), TF_ES_ASYNC | TF_ES_READ, &result);
+        Expect(result == TF_S_ASYNC, "old scope read is really deferred");
+        ime->OnPushContext(&current);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&current), "new context read completes before old callback");
+        const bool password = ime->is_password_field_;
+        const bool plain = ime->is_plain_keys_field_;
+        const auto generation = ime->input_scope_generation_;
+        old.RunQueued();
+        Expect(!delayed->action_succeeded(), "late old-context edit session is rejected");
+        Expect(ime->is_password_field_ == password && ime->is_plain_keys_field_ == plain &&
+               ime->input_scope_generation_ == generation && !ime->input_scope_check_pending_,
+               "late old-context result cannot change the current verdict");
+    }
+
+    fixture::Reset();
+    Context same(IS_NUMBER);
+    ImeOwner ime;
+    ime->MarkInputScopeCheckPending(&same);
+    vn_ime::ComPtr<vn_ime::EditSession> delayed;
+    delayed.Attach(new vn_ime::EditSession(ime.value, &same, vn_ime::EditAction::CheckPassword));
+    HRESULT result = E_FAIL;
+    same.RequestEditSession(1, delayed.Get(), TF_ES_ASYNC | TF_ES_READ, &result);
+    ime->MarkInputScopeCheckPending(&same);
+    same.property.scope.value = IS_PASSWORD;
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&same) && ime->is_password_field_, "new generation on same context is password");
+    same.property.scope.value = IS_DEFAULT;
+    same.RunQueued();
+    Expect(!delayed->action_succeeded() && ime->is_password_field_,
+           "old generation cannot clear current password even when context identity is reused");
+}
+
+void TestReentrantScopeRead() {
+    fixture::Reset();
+    Context old(IS_NUMBER), current(IS_PASSWORD);
+    ImeOwner ime;
+    ime->MarkInputScopeCheckPending(&old);
+    old.property.on_read = [&] {
+        ime->OnPushContext(&current);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&current), "reentrant new context read completes");
+    };
+    vn_ime::ComPtr<vn_ime::EditSession> session;
+    session.Attach(new vn_ime::EditSession(ime.value, &old, vn_ime::EditAction::CheckPassword));
+    session->DoEditSession(1);
+    Expect(!session->action_succeeded() && ime->is_password_field_ && !ime->is_plain_keys_field_,
+           "focus change during GetValue rejects the old result after COM returns");
+}
+
+void TestRefusedAndPendingScopeReads() {
+    fixture::Reset();
+    Context context;
+    ImeOwner ime;
+    context.refuse_sync = context.refuse_async = true;
+    BOOL eaten = TRUE;
+    ime->OnTestKeyDown(&context, 'A', 0, &eaten);
+    Expect(!eaten && context.reads == 1, "first standalone key passes through a refused scope read");
+    Expect(ime->input_scope_check_pending_ && ime->IsSecureInputContext() &&
+           !ime->engine_.HasPendingRaw(), "refused read stays unknown without accumulating typed text");
+    const unsigned reads = context.reads;
+    ime->OnKeyDown(&context, 'A', 0, &eaten);
+    Expect(!eaten && context.reads == reads, "action sink does not repeat the refused read for the same key");
+    context.refuse_sync = context.refuse_async = false;
+    Expect(ime->EnsureInputScopeForKey(&context, 'A', true), "next standalone key retries the previously refused read");
+    Expect(!ime->input_scope_check_pending_ && !ime->IsSecureInputContext(), "retry recovers ordinary typing");
+
+    ime->MarkInputScopeCheckPending(&context);
+    context.defer_sync = true;
+    Expect(!ime->EnsureInputScopeCheckedForTextKey(&context), "queued-only read is not treated as an executed result");
+    Expect(ime->input_scope_check_pending_ && ime->IsSecureInputContext(), "queued-only read stays fail closed");
+    context.defer_sync = false;
+    context.RunQueued();
+    Expect(!ime->input_scope_check_pending_, "current deferred result can settle the scope");
+
+    for (const HRESULT unavailable : {E_NOTIMPL, E_NOINTERFACE}) {
+        ime->MarkInputScopeCheckPending(&context);
+        context.property_result = unavailable;
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) && !ime->IsSecureInputContext(),
+               "host without input scope support can still type");
+    }
+    context.property_result = E_FAIL;
+    ime->MarkInputScopeCheckPending(&context);
+    Expect(!ime->EnsureInputScopeCheckedForTextKey(&context) && ime->IsSecureInputContext(),
+           "transient property failure is not confused with unsupported scopes");
+}
+
+void TestRepeatedBrowserFocusPreservesWord() {
+    fixture::Reset();
+    fixture::process_name = L"opera.exe";
+    fixture::window_class = L"Chrome_WidgetWin_1";
+    Context context;
+    Document document(context);
+    Composition composition(context.range);
+    ImeOwner ime;
+    ime->OnPushContext(&context);
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&context), "browser word has a verified scope");
+    ime->active_composition_ = vn_ime::ComPtr<ITfComposition>(&composition);
+    ime->engine_.ProcessKey(L'a');
+    const auto generation = ime->input_scope_generation_;
+    ime->OnSetFocus(&document, &document);
+    Expect(ime->HasActiveComposition() && ime->engine_.GetRawString() == L"a" &&
+           ime->input_scope_generation_ == generation && !ime->input_scope_check_pending_,
+           "duplicate browser focus callback preserves the in-flight word and verified scope");
+}
+
+void TestReconversionScopePreflight() {
+    fixture::Reset();
+    Context ordinary, password(IS_PASSWORD), background;
+    Document focused(ordinary);
+    ThreadManager manager;
+    manager.focused_document = &focused;
+    ImeOwner ime;
+    ime->thread_mgr_ = vn_ime::ComPtr<ITfThreadMgr>(&manager);
+    BOOL convertible = TRUE;
+    ITfRange* output = nullptr;
+    Expect(SUCCEEDED(ime->QueryRange(&ordinary.range, &output, &convertible)) &&
+           ordinary.reads >= 1 && !ime->input_scope_check_pending_,
+           "reconversion before the first key verifies the focused scope");
+    Expect(!convertible && !output, "empty ordinary range is not spuriously reconvertible");
+    const auto generation = ime->input_scope_generation_;
+    const unsigned reads = background.reads;
+    ime->QueryRange(&background.range, &output, &convertible);
+    Expect(background.reads == reads && ime->input_scope_generation_ == generation,
+           "background reconversion range cannot replace the focused scope");
+
+    focused.context = &password;
+    ime->MarkInputScopeCheckPending(&password);
+    ITfCandidateList* candidates = nullptr;
+    Expect(FAILED(ime->GetReconversion(&password.range, &candidates)) && !candidates &&
+           ime->is_password_field_, "candidate-list service rejects a verified password scope");
+    Expect(FAILED(ime->Reconvert(&password.range)), "reconversion apply rejects password scope");
+    focused.context = &ordinary;
+    ordinary.refuse_sync = true;
+    ime->MarkInputScopeCheckPending(&ordinary);
+    Expect(FAILED(ime->Reconvert(&ordinary.range)) && ime->input_scope_check_pending_,
+           "reconversion apply remains fail closed when scope read is refused");
+}
+
+void OffProfile(vn_ime::AppInputProfileOrigin origin) {
+    fixture::config.app_input_profiles = {
+        {fixture::process_name, false, vn_ime::core::InputMethod::VNI, origin}};
+}
+
+void TestRestoreAfterBackgroundActivation() {
+    for (const bool use_key : {false, true}) {
+        fixture::Reset();
+        fixture::foreground = false;
+        OffProfile(vn_ime::AppInputProfileOrigin::Automatic);
+        ThreadManager manager;
+        Context context(IS_NUMBER); // the test key need not mutate a document
+        ImeOwner ime;
+        Expect(SUCCEEDED(ime->ActivateEx(&manager, 1, 0)), "actual background activation succeeds");
+        Expect(ime->automatic_profile_restore_.Pending() && fixture::restore_requests == 0 &&
+               ime->typing_mode_ == 1, "background activation defers Automatic Off restore");
+        fixture::foreground = true;
+        if (use_key) {
+            BOOL eaten = TRUE;
+            ime->OnTestKeyDown(&context, 'A', 0, &eaten);
+        } else {
+            ime->OnSetThreadFocus();
+        }
+        Expect(fixture::restore_requests == 1 && !ime->automatic_profile_restore_.Pending() &&
+               ime->typing_mode_ == 0 && fixture::config.app_input_profiles[0].enabled,
+               "first real key or thread focus restores the deferred automatic profile");
+        ime->OnSetThreadFocus();
+        ime->CheckAndReloadConfig();
+        Expect(fixture::restore_requests == 1, "successful restore is not repeated by later focus or keys");
+    }
+}
+
+void TestRestoreRetryAndManualOff() {
+    fixture::Reset();
+    fixture::tray_available = false;
+    OffProfile(vn_ime::AppInputProfileOrigin::Automatic);
+    ThreadManager manager;
+    ImeOwner ime;
+    ime->ActivateEx(&manager, 1, 0);
+    Expect(fixture::restore_requests == 1 && ime->automatic_profile_restore_.Pending(), "failed IPC preserves the activation intent");
+    fixture::tray_available = true;
+    fixture::tick += 499;
+    ime->OnSetThreadFocus();
+    Expect(fixture::restore_requests == 1 && ime->typing_mode_ == 1, "busy tray retry does not run on every key");
+    fixture::tick += 1;
+    fixture::query_available = false;
+    ime->CheckAndReloadConfig();
+    Expect(fixture::restore_requests == 2 && !ime->automatic_profile_restore_.Pending(), "failed IPC retries after its bounded interval");
+    Expect(ime->typing_mode_ == 1, "unavailable profile query preserves the last authoritative Off reply");
+    fixture::query_available = true;
+    fixture::tick += 500;
+    ime->CheckAndReloadConfig();
+    Expect(ime->typing_mode_ == 0, "next successful query observes the restored Vietnamese profile");
+
+    ime->Deactivate();
+    fixture::Reset();
+    fixture::foreground = false;
+    OffProfile(vn_ime::AppInputProfileOrigin::Manual);
+    ime->ActivateEx(&manager, 1, 0);
+    fixture::foreground = true;
+    ime->OnSetThreadFocus();
+    Expect(fixture::restore_requests == 1 && !ime->automatic_profile_restore_.Pending() &&
+           ime->typing_mode_ == 1 && !fixture::config.app_input_profiles[0].enabled &&
+           fixture::config.app_input_profiles[0].origin == vn_ime::AppInputProfileOrigin::Manual,
+           "acknowledged restore cannot enable a Manual Off profile");
+}
+
+void TestRestoreOwnershipAndCancellation() {
+    fixture::Reset();
+    fixture::foreground_thread_matches = false;
+    OffProfile(vn_ime::AppInputProfileOrigin::Automatic);
+    ThreadManager manager;
+    ImeOwner ime;
+    ime->ActivateEx(&manager, 1, 0);
+    Expect(fixture::restore_requests == 0 && ime->automatic_profile_restore_.Pending(),
+           "another UI thread in the same process cannot consume the restore intent");
+    fixture::foreground_thread_matches = true;
+    ime->OnSetThreadFocus();
+    Expect(fixture::restore_requests == 1 && ime->typing_mode_ == 0,
+           "owning thread retries immediately after foreground ownership matches");
+    ime->Deactivate();
+
+    fixture::Reset();
+    fixture::foreground = false;
+    OffProfile(vn_ime::AppInputProfileOrigin::Automatic);
+    ime->ActivateEx(&manager, 1, 0);
+    ime->Deactivate();
+    fixture::foreground = true;
+    ime->OnSetThreadFocus();
+    ime->CheckAndReloadConfig();
+    Expect(!ime->automatic_profile_restore_.Pending() && fixture::restore_requests == 0,
+           "deactivation cancels a restore that never reached the foreground");
+
+    fixture::foreground = false;
+    ime->ActivateEx(&manager, 1, 0);
+    fixture::tray_available = false;
+    ime->ToggleTypingMode();
+    fixture::tray_available = fixture::foreground = true;
+    fixture::tick += 1000;
+    ime->OnSetThreadFocus();
+    Expect(!ime->automatic_profile_restore_.Pending() && fixture::restore_requests == 0,
+           "explicit toggle cancels the older restore intent even when its IPC fails");
+}
+
+void TestTrayChoiceDuringPendingRestore() {
+    for (bool explicit_menu_off : {false, true}) {
+        fixture::Reset();
+        fixture::foreground = false;
+        OffProfile(vn_ime::AppInputProfileOrigin::Automatic);
+        fixture::config.app_input_profiles[0].enabled = !explicit_menu_off;
+        ThreadManager manager;
+        ImeOwner ime;
+        ime->ActivateEx(&manager, 1, 0);
+        Expect(ime->automatic_profile_restore_.Pending() && fixture::restore_requests == 0,
+               "background activation leaves a restore pending before a tray choice");
+        // The tray/global hotkey uses these server helpers directly, without
+        // calling VietnameseIME::ToggleTypingMode on this instance.
+        const auto choice = explicit_menu_off
+            ? vn_ime::ApplyUserSelectedInputMode(
+                  fixture::config, L"chatgpt.exe", vn_ime::AppInputMode::Off)
+            : vn_ime::ToggleUserInputMode(fixture::config, L"chatgpt.exe");
+        Expect(choice.changed &&
+                   fixture::config.app_input_profiles[0].origin == vn_ime::AppInputProfileOrigin::Manual,
+               "newer tray Off takes ownership of an existing automatic profile");
+        fixture::foreground = true;
+        ime->OnSetThreadFocus();
+        Expect(fixture::restore_requests == 1 && !ime->automatic_profile_restore_.Pending() &&
+                   !fixture::config.app_input_profiles[0].enabled && ime->typing_mode_ == 1,
+               "actual delayed IME restore cannot reverse explicit tray Off");
+    }
+}
+
+void TestFailedLocalRestorePersistence() {
+    fixture::Reset();
+    fixture::packaged = fixture::tray_available = fixture::save_succeeds = false;
+    OffProfile(vn_ime::AppInputProfileOrigin::Automatic);
+    ThreadManager manager;
+    ImeOwner ime;
+    ime->ActivateEx(&manager, 1, 0);
+    Expect(fixture::save_requests == 1 && ime->automatic_profile_restore_.Pending() &&
+           !fixture::config.app_input_profiles[0].enabled,
+           "failed local fallback save does not mark restoration complete");
+    fixture::save_succeeds = true;
+    fixture::tick += 500;
+    ime->CheckAndReloadConfig();
+    Expect(fixture::save_requests == 2 && !ime->automatic_profile_restore_.Pending() &&
+           ime->typing_mode_ == 0 && fixture::config.app_input_profiles[0].enabled,
+           "local fallback retries persistence before enabling Vietnamese");
+}
+}
+
+int main() {
+    TestScopeFixture();
+    TestPoppedRestrictiveScope();
+    TestLateScopeRead();
+    TestReentrantScopeRead();
+    TestRefusedAndPendingScopeReads();
+    TestRepeatedBrowserFocusPreservesWord();
+    TestReconversionScopePreflight();
+    TestRestoreAfterBackgroundActivation();
+    TestRestoreRetryAndManualOff();
+    TestRestoreOwnershipAndCancellation();
+    TestTrayChoiceDuringPendingRestore();
+    TestFailedLocalRestorePersistence();
+    Expect(fixture::total_input_or_message_requests == 0,
+           "lifecycle tests never dispatch synthetic input or window messages");
+    std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);
+    return failed == 0 ? 0 : 1;
+}

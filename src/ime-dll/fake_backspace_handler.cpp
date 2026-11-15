@@ -250,6 +250,21 @@ bool IsAndroidEmulatorProcess(std::wstring_view process_name) noexcept {
            EqualsIgnoreCase(filename, L"nemuplayer.exe");
 }
 
+// PDF-XChange Editor 11, which renamed PDFXEdit.exe to PXCEditor.exe. Its
+// search box (a PXE:{...} window) drew a line under the word being typed
+// while Neokey handed out TF_LS_NONE, and Enter had to be pressed twice: the
+// first only committed the word, since under its new name the program had
+// dropped out of IsNativeEnterReplayTargetApp. Typed as real keys there is no
+// composition to underline or to commit, and Enter reaches the box at once.
+// PDFXEdit.exe keeps its composition and its Enter replay; it was not looked
+// at again.
+bool IsPdfXChangeEditor11Process(std::wstring_view process_name) noexcept {
+    if (process_name.empty()) {
+        return false;
+    }
+    return EqualsIgnoreCase(ExtractFileName(process_name), L"pxceditor.exe");
+}
+
 // Hosts that hand most injected keys back to TSF with the 0xDEADC0DE marker
 // and the odd one without it, so a key that came back marked proves nothing
 // about the next (SyntheticEditEchoState::marker_unreliable). MuMu Player does
@@ -291,6 +306,8 @@ bool IsFakeBackspaceTargetApp(
            IsCorelDrawProcess(focused_process) ||
            IsPhotoshopProcess(host_process) ||
            IsPhotoshopProcess(focused_process) ||
+           IsPdfXChangeEditor11Process(host_process) ||
+           IsPdfXChangeEditor11Process(focused_process) ||
            IsOutlookProcess(host_process) ||
            IsOutlookProcess(focused_process);
 }
@@ -335,10 +352,16 @@ bool IsNativeEnterReplayTargetApp(
         // was taken - a search in the search box, a new line in an annotation.
         // The hazard with Enter is order rather than count, and the delay below
         // for these same programs is what answers that.
+        //
+        // PXCEditor.exe is the same program from version 11. It is typed with
+        // real keys now (IsPdfXChangeEditor11Process), so nothing is composing
+        // when Enter comes; it stays here for "pxceditor.exe:composition" in
+        // the direct-app list, which brings the composition back.
         if (EqualsIgnoreCase(file, L"telegram.exe") ||
             EqualsIgnoreCase(file, L"viber.exe") ||
             EqualsIgnoreCase(file, L"notepad++.exe") ||
-            EqualsIgnoreCase(file, L"pdfxedit.exe")) {
+            EqualsIgnoreCase(file, L"pdfxedit.exe") ||
+            EqualsIgnoreCase(file, L"pxceditor.exe")) {
             return true;
         }
         // Every web browser, which for a while was only Firefox. The names were

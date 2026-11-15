@@ -40,6 +40,8 @@
 #include "auto_capitalize_context.hpp"
 #include "key_dispatch_policy.hpp"
 #include "uia_text.hpp"
+#include "automatic_profile_restore_tests.hpp"
+#include "tray_config_cache_tests.hpp"
 
 using namespace vn_ime::core;
 
@@ -4100,13 +4102,13 @@ void test_per_app_runtime_and_tray_policy() {
                 app_on.target == AppInputUpdateTarget::ExistingProfile &&
                 profile_off.has_value() && !profile_off->enabled &&
                 profile_off->preferred_method == test_case.method &&
-                profile_off->origin == AppInputProfileOrigin::Automatic &&
+                profile_off->origin == AppInputProfileOrigin::Manual &&
                 profile_on.has_value() && profile_on->enabled &&
                 profile_on->preferred_method == test_case.method &&
-                profile_on->origin == AppInputProfileOrigin::Automatic &&
+                profile_on->origin == AppInputProfileOrigin::Manual &&
                 automatic_toggle.typing_mode == global_typing_mode_before &&
                 automatic_toggle.input_method == global_method_before,
-            std::string("Per-app automatic hotkey Off/On preserves ") +
+            std::string("Explicit per-app hotkey Off/On owns the rule and preserves ") +
                 test_case.name + " without global drift");
     }
 
@@ -10952,6 +10954,20 @@ void test_fake_backspace_and_coreldraw_compatibility() {
                 "and is recognised from a full path as the host process");
     assert_true(!vn_ime::fake_backspace::IsNativeEnterReplayTargetApp(L"", L"pdfxedit_helper.exe"),
                 "a program that merely starts with the same name is not it");
+    // Version 11 is PXCEditor.exe. Its search box underlined the word and took
+    // two Enters, so it is typed with real keys; the Enter replay stays for
+    // "pxceditor.exe:composition".
+    for (const wchar_t* pxc : {L"PXCEditor.exe",
+                               L"C:\\Program Files\\PDF-XChange\\PDF Editor\\PXCEditor.exe"}) {
+        assert_true(vn_ime::fake_backspace::IsPdfXChangeEditor11Process(pxc) &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(pxc, L"") &&
+                        vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"", pxc) &&
+                        vn_ime::fake_backspace::IsNativeEnterReplayTargetApp(pxc, L""),
+                    "PDF-XChange Editor 11 takes the synthetic-key path and keeps the Enter replay");
+    }
+    assert_true(!vn_ime::fake_backspace::IsFakeBackspaceTargetApp(L"PDFXEdit.exe", L"") &&
+                    !vn_ime::fake_backspace::IsPdfXChangeEditor11Process(L"PDFXEdit.exe"),
+                "PDFXEdit.exe keeps its composition");
     assert_true(vn_ime::fake_backspace::IsNativeEnterReplayTargetApp(L"", L"notepad++.exe"), "Notepad++ is native enter replay app");
     // Every browser, because a browser runs pages it did not write. A page that
     // guards Enter on event.isComposing - which is how the check is normally
@@ -14036,6 +14052,8 @@ int main() {
     test_uia_object_given_back();
     test_vni_digit_without_word();
     test_append_only_reconversion();
+    vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
+    vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 
     std::cout << "\n========================================" << std::endl;
     std::cout << " TESTS SUMMARY: " << std::endl;

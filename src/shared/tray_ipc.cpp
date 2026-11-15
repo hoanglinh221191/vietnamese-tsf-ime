@@ -84,14 +84,17 @@ bool SendConfigRequest(const ConfigRequest& request) noexcept {
     payload.cbData = static_cast<DWORD>(sizeof(ConfigRequest));
     payload.lpData = const_cast<ConfigRequest*>(&request);
 
-    // A timeout, because this runs on the thread that is handling a keystroke
-    // and the tray may be busy with a dialog. Losing the rule is better than
-    // stalling the typist; the next activation asks again.
+    // Restoration can also be retried at a real key after background
+    // activation. Bound that wait like a mode query and do not reenter the
+    // input thread; the pending restore will retry if the tray is busy.
+    const bool restore = request.kind ==
+        static_cast<uint32_t>(RequestKind::RestoreAutomatic);
     DWORD_PTR answer = 0;
     const LRESULT sent = ::SendMessageTimeoutW(
         tray, WM_COPYDATA, reinterpret_cast<WPARAM>(nullptr),
         reinterpret_cast<LPARAM>(&payload),
-        SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &answer);
+        SMTO_ABORTIFHUNG | (restore ? SMTO_BLOCK : SMTO_NORMAL),
+        restore ? 30 : 2000, &answer);
     return sent != 0 && answer != 0;
 }
 

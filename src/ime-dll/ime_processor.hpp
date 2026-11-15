@@ -21,6 +21,7 @@
 #include "word_inline_policy.hpp"
 #include "fake_backspace_handler.hpp"
 #include "auto_capitalize_context.hpp"
+#include "automatic_profile_restore.hpp"
 
 // Define ITfTextInputProcessorEx manually as it might be missing in some MinGW headers
 #ifndef __ITfTextInputProcessorEx_INTERFACE_DEFINED__
@@ -544,11 +545,15 @@ private:
     bool TryBrowserUrlTypedReconversion(
         ITfContext* pic, wchar_t ch, bool apply);
     void ClearBrowserUrlPendingReconversion() noexcept;
-    void MarkBrowserInputScopeCheckPending(ITfContext* pic) noexcept;
-    void ResetBrowserInputScopeCheck() noexcept;
-    bool IsBrowserInputScopeContextCurrent(
+    void MarkInputScopeCheckPending(ITfContext* pic) noexcept;
+    void ResetInputScopeCheck() noexcept;
+    bool IsInputScopeContextCurrent(
         ITfContext* pic) const noexcept;
-    bool EnsureBrowserInputScopeCheckedForTextKey(ITfContext* pic);
+    bool CanApplyInputScopeResult(
+        ITfContext* pic, ULONGLONG generation) const noexcept;
+    bool EnsureInputScopeCheckedForTextKey(ITfContext* pic);
+    bool EnsureInputScopeForKey(ITfContext* pic, WPARAM key, bool test_sink);
+    bool EnsureInputScopeForReconversion(ITfContext* pic);
     bool IsExcelApp() const;
     // A text box that suggests as it is typed into: Office's NetUI boxes, the
     // font box among them. See core::DecideCompletingBoxKey.
@@ -1039,9 +1044,12 @@ private:
     core::EnglishProtectionLevel browser_url_pending_english_level_ =
         core::EnglishProtectionLevel::Balanced;
     bool browser_url_pending_smart_context_protection_ = true;
-    bool browser_input_scope_check_pending_ = false;
-    bool browser_input_scope_test_gate_attempted_ = false;
-    ComPtr<ITfContext> browser_input_scope_context_;
+    // Input scopes belong to one context and one focus generation. A queued
+    // read from an older field must not change how the current field types.
+    ULONGLONG input_scope_generation_ = 0;
+    bool input_scope_check_pending_ = true;
+    bool input_scope_test_gate_attempted_ = false;
+    ComPtr<ITfContext> input_scope_context_;
     DWORD text_edit_cookie_ = 0;
     ComPtr<ITfContext> selection_context_;
     void UnadviseSelectionSink();
@@ -1256,6 +1264,8 @@ private:
     static DWORD WINAPI RegistryWatchThreadProc(LPVOID lpParam);
     static LRESULT CALLBACK MouseHookSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
     void CheckAndReloadConfig();
+    bool RetryAutomaticProfileRestore();
+    AutomaticProfileRestoreRetry automatic_profile_restore_;
     // Whether this commit will read the token before it. See the definition:
     // Fuzzy Input used to be the only reader, and the corrector at Experimental
     // now needs it as well.

@@ -110,6 +110,10 @@ cmd.exe /c "call "!VCVARS!" amd64_arm64 && cl.exe /nologo /std:c++latest /utf-8 
 if errorlevel 1 exit /b 1
 
 :build_complete
+if /I not "%~1"=="arm64" (
+    call "%~dp0build_ime_lifecycle_tests.bat"
+    if errorlevel 1 exit /b 1
+)
 :: Clean up temp obj files in root if any
 del /q *.obj 2>nul
 

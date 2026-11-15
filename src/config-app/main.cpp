@@ -26,6 +26,7 @@ namespace Gdiplus {
 #include "resources.h"
 #include "config.hpp"
 #include "tray_ipc.hpp"
+#include "tray_config_cache.hpp"
 #include "logger.hpp"
 #include "dialog_layout.hpp"
 #include "shorthand_template.hpp"
@@ -43,6 +44,8 @@ extern std::wstring g_lastActiveProcessName;
 extern std::wstring g_lastActiveProcessPath;
 
 namespace {
+
+TrayConfigCache g_trayConfigCache;
 
 struct GdiplusScope {
     ULONG_PTR token = 0;
@@ -1652,7 +1655,11 @@ bool SaveConfigWithFeedback(HWND owner, const IMEConfig& config) {
             L"Neokey",
             MB_OK | MB_ICONWARNING);
     }
-    if (SaveConfigToRegistry(saved, true)) {
+    const bool save_succeeded = SaveConfigToRegistry(saved, true);
+    // A failed save can still have written some values. Either way, replies to
+    // the text service must be read again, even when the revision did not move.
+    g_trayConfigCache.Invalidate();
+    if (save_succeeded) {
         return true;
     }
     MessageBoxW(
@@ -2343,6 +2350,7 @@ INT_PTR CALLBACK ShorthandDialogProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPA
                 std::wstring filePath = GetShorthandFilePath(nullptr);
                 if (WriteShorthandFile(filePath, content)) {
                     TouchConfigRevision();
+                    g_trayConfigCache.Invalidate();
                 } else {
                     MessageBoxW(
                         hwndDlg,
@@ -5034,16 +5042,11 @@ LRESULT ApplyServiceConfigRequest(HWND hwnd,
 
     if (request.kind == static_cast<uint32_t>(
             vn_ime::tray_ipc::RequestKind::QueryInputMode)) {
-        // Keystroke queries only need a value read while settings are stable.
-        // Sample the revision first so a racing save is retried next time.
-        static std::optional<IMEConfig> cached;
-        static std::optional<ULONGLONG> cached_revision;
+        // Revisions can repeat. Local saves invalidate at once, and the age
+        // bound prevents an unobserved external save staying stale forever.
         const auto revision = ReadConfigRevision();
-        if (!cached || !revision || revision != cached_revision) {
-            cached = LoadConfigFromRegistry();
-            cached_revision = revision;
-        }
-        const IMEConfig& config = *cached;
+        const IMEConfig& config = g_trayConfigCache.Read(
+            revision, GetTickCount64(), LoadConfigFromRegistry);
         return static_cast<LRESULT>(vn_ime::tray_ipc::EncodeInputProfile(
             ResolveEffectiveAppInputProfile(config.enable_app_input_profiles,
                 config.app_input_profiles, process_name,
@@ -5086,7 +5089,9 @@ LRESULT ApplyServiceConfigRequest(HWND hwnd,
         // and most of those have nothing to record.
         return true;
     }
-    if (!SaveConfigToRegistry(config, true)) {
+    const bool save_succeeded = SaveConfigToRegistry(config, true);
+    g_trayConfigCache.Invalidate();
+    if (!save_succeeded) {
         return false;
     }
     UpdateTrayIcon(hwnd);
@@ -5232,6 +5237,7 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         case WM_USER_CONFIG_CHANGED: {
+            g_trayConfigCache.Invalidate();
             UpdateTrayIcon(hwnd);
             if (g_isDialogActive && g_hwndDlg) {
                 UpdateDialogIcon(g_hwndDlg);

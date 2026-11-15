@@ -93,7 +93,16 @@ $(OUT_DIR)/resources_arm64.res: src/config-app/resources.rc src/config-app/resou
 	@if not exist "$(OUT_DIR)" mkdir "$(OUT_DIR)"
 	cmd.exe /c "call $(VCVARS) amd64_arm64 && rc.exe /nologo /c65001 $(RC_VERSION) /fo $(OUT_DIR)/resources_arm64.res /i src/config-app src/config-app/resources.rc"
 
-tests: $(TEST_TARGET) $(TEST_TARGET_X86) $(SETUP_TEST_TARGET)
+tests: $(TEST_TARGET) $(TEST_TARGET_X86) $(SETUP_TEST_TARGET) lifecycle-tests
+
+$(TARGET_X64) $(TARGET_X86) $(TARGET_ARM64): src/shared/automatic_profile_restore.hpp
+$(CONFIG_TARGET) $(CONFIG_TARGET_ARM64): src/shared/tray_config_cache.hpp
+$(TEST_TARGET) $(TEST_TARGET_X86) $(TEST_TARGET_ARM64): tests/automatic_profile_restore_tests.hpp tests/tray_config_cache_tests.hpp src/shared/automatic_profile_restore.hpp src/shared/tray_config_cache.hpp
+
+# The lifecycle harness executes real IME callbacks against in-memory hosts.
+# Always rebuild it so changes to the included IME/header code are exercised.
+lifecycle-tests:
+	cmd.exe /c "set OUT_DIR=$(OUT_DIR)&& call build_ime_lifecycle_tests.bat"
 
 $(SETUP_TEST_TARGET): $(SETUP_TEST_SOURCES) src/shared/setup_logic.hpp src/config-app/setup_commands.hpp src/config-app/setup_actions.hpp
 	@if not exist "$(OUT_DIR)" mkdir "$(OUT_DIR)"
@@ -119,4 +128,4 @@ clean:
 	@if exist $(OUT_DIR) rmdir /s /q $(OUT_DIR)
 	@del /q *.obj *.lib *.exp *.res *.o 2>nul || exit 0
 
-.PHONY: all arm64 clean tests
+.PHONY: all arm64 clean tests lifecycle-tests

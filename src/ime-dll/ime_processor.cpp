@@ -2058,13 +2058,15 @@ public:
           requested_range_(requested_range),
           ref_count_(1),
           replay_vk_(replay_vk),
-          host_owned_commit_delimiter_(host_owned_commit_delimiter) {
+          host_owned_commit_delimiter_(host_owned_commit_delimiter),
+          input_scope_generation_(ime ? ime->input_scope_generation_ : 0) {
         if (ime_) ime_->AddRef();
         if (pic_) pic_->AddRef();
     }
 
     EditSession(VietnameseIME* ime, ITfContext* pic, EditAction action, const std::wstring& str) noexcept
-        : ime_(ime), pic_(pic), action_(action), ch_(0), requested_range_(nullptr), ref_count_(1), str_(str), replay_vk_(0) {
+        : ime_(ime), pic_(pic), action_(action), ch_(0), requested_range_(nullptr), ref_count_(1), str_(str), replay_vk_(0),
+          input_scope_generation_(ime ? ime->input_scope_generation_ : 0) {
         if (ime_) ime_->AddRef();
         if (pic_) pic_->AddRef();
     }
@@ -2135,68 +2137,96 @@ public:
         } guard(ime_);
 
         if (action_ == EditAction::CheckPassword) {
-            logger::Log(logger::Level::Info, L"EditSession: executing CheckPassword...");
             action_executed_ = true;
-            action_succeeded_ = true;
-            ime_->SetPasswordField(false);
-            ime_->SetPlainKeysField(false);
-            ComPtr<ITfReadOnlyProperty> prop;
-            if (SUCCEEDED(pic_->GetAppProperty(GUID_PROP_INPUTSCOPE_LOCAL, prop.GetAddressOf())) && prop) {
+            if (!ime_->CanApplyInputScopeResult(pic_, input_scope_generation_)) {
+                logger::Log(logger::Level::Debug,
+                            L"InputScope: discarded a read from an older context or focus generation");
+                return S_OK;
+            }
+
+            bool password = false;
+            bool plain_keys = false;
+            // Hosts that do not implement input scopes still support ordinary
+            // typing. A transient failure is different: leave the check pending
+            // and pass text to the host until a later read succeeds.
+            const auto scope_unavailable = [](HRESULT hr) {
+                return hr == E_NOTIMPL || hr == E_NOINTERFACE;
+            };
+            const auto read_scope = [&]() -> HRESULT {
+                ComPtr<ITfReadOnlyProperty> prop;
+                HRESULT hr = pic_->GetAppProperty(
+                    GUID_PROP_INPUTSCOPE_LOCAL, prop.GetAddressOf());
+                if (scope_unavailable(hr)) return S_OK;
+                if (FAILED(hr)) return hr;
+                if (!prop) return S_OK;
+
                 ComPtr<ITfRange> range;
-                TF_SELECTION sel;
+                TF_SELECTION sel{};
                 ULONG fetched = 0;
-                if (SUCCEEDED(pic_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0) {
+                hr = pic_->GetSelection(
+                    ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
+                if (FAILED(hr) && !scope_unavailable(hr)) return hr;
+                if (SUCCEEDED(hr) && fetched > 0 && sel.range) {
                     range.Attach(sel.range);
                 } else {
-                    ComPtr<ITfRange> start_range;
-                    if (SUCCEEDED(pic_->GetStart(ec, start_range.GetAddressOf()))) {
-                        range = start_range;
-                    }
+                    hr = pic_->GetStart(ec, range.GetAddressOf());
+                    if (FAILED(hr)) return hr;
                 }
+                if (!range) return E_FAIL;
 
-                if (range) {
-                    VARIANT var;
-                    VariantInit(&var);
-                    if (SUCCEEDED(prop->GetValue(ec, range.Get(), &var))) {
-                        if (var.vt == VT_UNKNOWN && var.punkVal != nullptr) {
-                            ComPtr<ITfInputScope> input_scope;
-                            if (SUCCEEDED(var.punkVal->QueryInterface(IID_ITfInputScope_LOCAL, reinterpret_cast<void**>(input_scope.GetAddressOf())))) {
-                                InputScope* scopes = nullptr;
-                                UINT count = 0;
-                                if (SUCCEEDED(input_scope->GetInputScopes(&scopes, &count)) && scopes) {
-                                    for (UINT i = 0; i < count; ++i) {
-                                        logger::LogFormat(logger::Level::Info, L"Found InputScope: %u", static_cast<unsigned int>(scopes[i]));
-                                        if (IsPasswordInputScope(scopes[i])) {
-                                            logger::Log(logger::Level::Info, L"Password field detected via InputScope");
-                                            ime_->SetPasswordField(true);
-                                            break;
-                                        }
-                                    }
-                                    if (!ime_->IsPasswordField() &&
-                                        InputScopesTakePlainKeys(
-                                            std::span<const InputScope>(scopes, count))) {
-                                        logger::Log(logger::Level::Info,
-                                                    L"Email, phone or number field detected via InputScope: keys pass as typed");
-                                        ime_->SetPlainKeysField(true);
-                                    }
-                                    ::CoTaskMemFree(scopes);
-                                }
+                VARIANT var;
+                VariantInit(&var);
+                hr = prop->GetValue(ec, range.Get(), &var);
+                if (SUCCEEDED(hr) && var.vt == VT_UNKNOWN && var.punkVal) {
+                    ComPtr<ITfInputScope> input_scope;
+                    hr = var.punkVal->QueryInterface(
+                        IID_ITfInputScope_LOCAL,
+                        reinterpret_cast<void**>(input_scope.GetAddressOf()));
+                    if (SUCCEEDED(hr) && input_scope) {
+                        InputScope* scopes = nullptr;
+                        UINT count = 0;
+                        hr = input_scope->GetInputScopes(&scopes, &count);
+                        if (SUCCEEDED(hr) && (count == 0 || scopes)) {
+                            for (UINT i = 0; i < count; ++i) {
+                                logger::LogFormat(logger::Level::Info,
+                                    L"Found InputScope: %u", static_cast<unsigned>(scopes[i]));
+                                password = password || IsPasswordInputScope(scopes[i]);
                             }
+                            plain_keys = !password && InputScopesTakePlainKeys(
+                                std::span<const InputScope>(scopes, count));
+                        } else if (SUCCEEDED(hr)) {
+                            hr = E_FAIL;
                         }
-                        VariantClear(&var);
+                        ::CoTaskMemFree(scopes);
                     }
                 }
+                VariantClear(&var);
+                return scope_unavailable(hr) ? S_OK : hr;
+            };
+            const HRESULT scope_hr = read_scope();
+            // Reading a host property can re-enter TSF. Check ownership again
+            // before publishing either flag, including an ordinary-text result.
+            if (FAILED(scope_hr) ||
+                !ime_->CanApplyInputScopeResult(pic_, input_scope_generation_)) {
+                logger::LogFormat(logger::Level::Warning,
+                    L"InputScope: read not applied hr=0x%08X generation=%llu",
+                    scope_hr, input_scope_generation_);
+                return S_OK;
             }
-            if (ime_->IsPasswordField() && ime_->HasActiveComposition()) {
-                // Not ended from here: this session may only read, and the
-                // host refused to end it (TF_E_NOLOCK) while the service let
-                // go of the word all the same.
-                logger::Log(logger::Level::Info, L"CheckPassword: queueing the end of the composition in secure context");
+            ime_->SetPasswordField(password);
+            ime_->SetPlainKeysField(plain_keys);
+            ime_->input_scope_check_pending_ = false;
+            action_succeeded_ = true;
+            logger::LogFormat(logger::Level::Info,
+                L"InputScope: applied generation=%llu password=%d plain=%d",
+                input_scope_generation_, password ? 1 : 0, plain_keys ? 1 : 0);
+            if (password && ime_->HasActiveComposition()) {
+                logger::Log(logger::Level::Info,
+                    L"CheckPassword: queueing the end of the composition in secure context");
                 ime_->QueueFinishCompositionAsShown();
             }
             return S_OK;
         }
-
         if (action_ == EditAction::DetectBrowserTextInputMode) {
             browser_text_input_mode_ =
                 BrowserTextInputMode::NativeComposition;
@@ -3656,6 +3686,7 @@ private:
     std::wstring retype_text_;
     WORD replay_vk_ = 0;
     wchar_t host_owned_commit_delimiter_ = L'\0';
+    ULONGLONG input_scope_generation_ = 0;
 };
 
 
@@ -3767,6 +3798,7 @@ STDMETHODIMP VietnameseIME::Activate(ITfThreadMgr* ptm, TfClientId tid) {
 
 STDMETHODIMP VietnameseIME::Deactivate() {
     logger::Log(logger::Level::Info, L"VietnameseIME::Deactivate called.");
+    automatic_profile_restore_.Cancel();
     if (HasPendingExcelEditEntryResume()) {
         SettleExcelEditEntryResume(excel_edit_entry_resume_context_.Get());
     }
@@ -3780,7 +3812,7 @@ STDMETHODIMP VietnameseIME::Deactivate() {
     const bool activation_ready = activation_ready_for_auto_exclude_;
     activation_ready_for_auto_exclude_ = false;
     current_app_explicitly_disabled_ = false;
-    ResetBrowserInputScopeCheck();
+    ResetInputScopeCheck();
     ResetDirectInlineState();
     browser_not_address_bar_context_.Reset();
     ClearShorthandCaretTransaction();
@@ -4015,48 +4047,10 @@ STDMETHODIMP VietnameseIME::ActivateEx(ITfThreadMgr* ptm, TfClientId tid, [[mayb
         category_mgr->RegisterGUID(GUID_VietnameseDisplayAttribute, &display_attribute_atom_);
     }
 
-    HWND fg_hwnd = ::GetForegroundWindow();
-    DWORD fg_pid = 0;
-    const DWORD fg_tid = fg_hwnd
-        ? ::GetWindowThreadProcessId(fg_hwnd, &fg_pid)
-        : 0;
-    const std::wstring process_name = host_process_name_.empty()
-        ? GetFocusedProcessName()
-        : host_process_name_;
-    if (fg_pid == ::GetCurrentProcessId() &&
-        fg_tid == ::GetCurrentThreadId()) {
-        if (AskTrayToRemember(
-                vn_ime::tray_ipc::RequestKind::RestoreAutomatic,
-                process_name)) {
-            logger::LogFormat(
-                logger::Level::Info,
-                L"Activate asked the tray to restore an Automatic Off profile "
-                L"for %ls",
-                process_name.c_str());
-        } else if (vn_ime::tray_ipc::IsPackagedProcess()) {
-            logger::LogFormat(
-                logger::Level::Warning,
-                L"Activate could not reach the tray for %ls, and this process "
-                L"is packaged, so nothing was written",
-                process_name.c_str());
-        } else {
-            IMEConfig initial_config = LoadConfigFromRegistry();
-            if (RestoreAutomaticAppInputProfileOnActivate(
-                    initial_config, process_name)) {
-                if (SaveConfigToRegistry(initial_config)) {
-                    logger::LogFormat(
-                        logger::Level::Info,
-                        L"Activate restored an Automatic Off profile for %ls",
-                        process_name.c_str());
-                } else {
-                    logger::Log(
-                        logger::Level::Warning,
-                        L"Activate could not persist a restored Automatic Off "
-                        L"profile");
-                }
-            }
-        }
-    }
+    // Activation can happen in the background, before this thread owns input
+    // or before the tray is ready. Keep the request until it is acknowledged.
+    automatic_profile_restore_.Begin();
+    RetryAutomaticProfileRestore();
 
     // Load initial config
     ReloadConfig();
@@ -4096,12 +4090,8 @@ STDMETHODIMP VietnameseIME::OnSetFocus(BOOL fForeground) {
         paced_edit_groups_.size() - (std::min)(paced_group_next_, paced_edit_groups_.size()));
     if (fForeground) {
         EnsureInkscapeSubclassed();
-        if (IsBrowserProcess()) {
-            ClearSensitiveState(false);
-            is_password_field_ = false;
-            is_plain_keys_field_ = false;
-            MarkBrowserInputScopeCheckPending(nullptr);
-        }
+        // Losing focus invalidates the scope for every host. A repeated gain
+        // notification must not clear a word still being composed here.
     }
     if (!fForeground && telegram_boundary_resume_state_.IsPending()) {
         ClearLastCommitUndo();
@@ -4112,7 +4102,6 @@ STDMETHODIMP VietnameseIME::OnSetFocus(BOOL fForeground) {
     FlushPacedSyntheticEdit();
     synthetic_edit_echo_.Clear();
     if (!fForeground) {
-        ResetBrowserInputScopeCheck();
         if (IsExcelApp()) {
             ResetExcelFormulaSession(L"foreground_lost");
         }
@@ -4138,13 +4127,16 @@ STDMETHODIMP VietnameseIME::OnSetFocus(BOOL fForeground) {
         }
         ClearSensitiveState(false);
     }
+    if (!fForeground) {
+        ResetInputScopeCheck();
+    }
     return S_OK;
 }
 
 STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     ClearBrowserUrlPendingReconversion();
-    browser_input_scope_test_gate_attempted_ = false;
+    input_scope_test_gate_attempted_ = false;
 
     const ULONG_PTR extra_info = static_cast<ULONG_PTR>(::GetMessageExtraInfo());
     const bool lost_marker_selection_key =
@@ -4216,6 +4208,10 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
     // Same sampling point, same reason: only a key the user really pressed
     // tells auto-capitalisation where the sentence starts, and this is the last
     // place every such key is still visible. See NoteTypedContextKey.
+    if (!EnsureInputScopeForKey(pic, wParam, true)) {
+        *pfEaten = FALSE;
+        return S_OK;
+    }
     NoteTypedContextKey(wParam, lParam, true);
     // A key arriving before the timer means the host has already drained the
     // synthetic Backspaces that were sent ahead of it, so the word can be put
@@ -4314,19 +4310,6 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
     }
 
     EnsureInkscapeSubclassed();
-
-    const bool browser_text_key = IsBrowserProcess() &&
-        IsValidCompositionKey(wParam, engine_.GetInputMethod());
-    if (ShouldRequestBrowserInputScopeCheck(
-            IsBrowserProcess(), browser_text_key,
-            browser_input_scope_check_pending_,
-            IsBrowserInputScopeContextCurrent(pic), false)) {
-        browser_input_scope_test_gate_attempted_ = true;
-        if (!EnsureBrowserInputScopeCheckedForTextKey(pic)) {
-            *pfEaten = FALSE;
-            return S_OK;
-        }
-    }
 
     if (PassKeyToPlainKeysField(pic)) {
         *pfEaten = FALSE;
@@ -4696,6 +4679,10 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
     // sinks call it; whichever runs first drains the bit and the other is a
     // no-op, which keeps it working on a host that skips OnTestKeyDown.
     DropDirectInlineOnPointerBoundary();
+    if (!EnsureInputScopeForKey(pic, wParam, false)) {
+        *pfEaten = FALSE;
+        return S_OK;
+    }
     NoteTypedContextKey(wParam, lParam, false);
     // A key arriving before the timer means the host has already drained the
     // synthetic Backspaces that were sent ahead of it, so the word can be put
@@ -5104,32 +5091,6 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
     }
 
     EnsureInkscapeSubclassed();
-
-    const bool browser_text_key = IsBrowserProcess() &&
-        IsValidCompositionKey(wParam, engine_.GetInputMethod());
-    const bool browser_scope_check_already_attempted =
-        std::exchange(browser_input_scope_test_gate_attempted_, false);
-    const bool browser_scope_context_current =
-        IsBrowserInputScopeContextCurrent(pic);
-    // Mid-word in this context, a refused check let the key through in
-    // OnTestKeyDown (DecideBrowserInputScopeCheck's composing_here) and leaves
-    // the check pending; the key is ours here too.
-    if (browser_scope_check_already_attempted &&
-        browser_input_scope_check_pending_ && browser_text_key &&
-        browser_scope_context_current && !WordInFlightIn(pic)) {
-        *pfEaten = FALSE;
-        return S_OK;
-    }
-    if (ShouldRequestBrowserInputScopeCheck(
-            IsBrowserProcess(), browser_text_key,
-            browser_input_scope_check_pending_,
-            browser_scope_context_current,
-            browser_scope_check_already_attempted)) {
-        if (!EnsureBrowserInputScopeCheckedForTextKey(pic)) {
-            *pfEaten = FALSE;
-            return S_OK;
-        }
-    }
 
     if (PassKeyToPlainKeysField(pic)) {
         *pfEaten = FALSE;
@@ -8202,20 +8163,20 @@ void VietnameseIME::ResetBrowserUrlNativeMode() noexcept {
     browser_url_native_mode_context_.Reset();
 }
 
-void VietnameseIME::MarkBrowserInputScopeCheckPending(
+void VietnameseIME::MarkInputScopeCheckPending(
     ITfContext* pic) noexcept {
-    browser_input_scope_check_pending_ = true;
-    browser_input_scope_test_gate_attempted_ = false;
-    browser_input_scope_context_.Reset();
-    if (pic) {
-        browser_input_scope_context_ = ComPtr<ITfContext>(pic);
-    }
+    ++input_scope_generation_;
+    input_scope_check_pending_ = true;
+    input_scope_test_gate_attempted_ = false;
+    is_password_field_ = false;
+    is_plain_keys_field_ = false;
+    // AddRef the incoming context before releasing the previous one: callers
+    // may be invalidating the very context already held by this cache.
+    input_scope_context_ = ComPtr<ITfContext>(pic);
 }
 
-void VietnameseIME::ResetBrowserInputScopeCheck() noexcept {
-    browser_input_scope_check_pending_ = false;
-    browser_input_scope_test_gate_attempted_ = false;
-    browser_input_scope_context_.Reset();
+void VietnameseIME::ResetInputScopeCheck() noexcept {
+    MarkInputScopeCheckPending(nullptr);
 }
 
 bool VietnameseIME::ActiveCompositionIsIn(ITfContext* pic) const noexcept {
@@ -8233,35 +8194,78 @@ bool VietnameseIME::ActiveCompositionIsIn(ITfContext* pic) const noexcept {
     return IsSameComObject(context.Get(), pic);
 }
 
-bool VietnameseIME::IsBrowserInputScopeContextCurrent(
+bool VietnameseIME::IsInputScopeContextCurrent(
     ITfContext* pic) const noexcept {
-    return pic && browser_input_scope_context_ &&
-        IsSameComObject(pic, browser_input_scope_context_.Get());
+    return pic && input_scope_context_ &&
+        (pic == input_scope_context_.Get() ||
+         IsSameComObject(pic, input_scope_context_.Get()));
 }
 
-bool VietnameseIME::EnsureBrowserInputScopeCheckedForTextKey(
+bool VietnameseIME::CanApplyInputScopeResult(
+    ITfContext* pic, ULONGLONG generation) const noexcept {
+    if (generation != input_scope_generation_) {
+        return false;
+    }
+    const bool same_context = IsInputScopeContextCurrent(pic);
+    // A COM identity query can reenter a host too, not only its property read.
+    return same_context && generation == input_scope_generation_;
+}
+
+bool VietnameseIME::EnsureInputScopeForKey(
+    ITfContext* pic, WPARAM key, bool test_sink) {
+    const bool attempted = !test_sink &&
+        std::exchange(input_scope_test_gate_attempted_, false);
+    if (HasTextShortcutModifier() ||
+        !IsValidCompositionKey(key, engine_.GetInputMethod())) {
+        return true;
+    }
+    const bool same_context = IsInputScopeContextCurrent(pic);
+    if (!input_scope_check_pending_ && same_context) {
+        return true;
+    }
+    if (attempted && same_context) {
+        return false;
+    }
+    if (test_sink) {
+        input_scope_test_gate_attempted_ = true;
+    }
+    return EnsureInputScopeCheckedForTextKey(pic);
+}
+
+bool VietnameseIME::EnsureInputScopeForReconversion(ITfContext* pic) {
+    if (!pic) return false;
+    // A function-provider caller can retain a range from another document.
+    // Do not let checking that range change the current typing field's flags.
+    if (thread_mgr_) {
+        ComPtr<ITfDocumentMgr> focused_document;
+        ComPtr<ITfContext> focused_context;
+        if (FAILED(thread_mgr_->GetFocus(focused_document.GetAddressOf())) ||
+            !focused_document ||
+            FAILED(focused_document->GetTop(focused_context.GetAddressOf())) ||
+            !focused_context || !IsSameComObject(pic, focused_context.Get())) {
+            return false;
+        }
+    } else if (!IsInputScopeContextCurrent(pic)) {
+        return false;
+    }
+    return EnsureInputScopeCheckedForTextKey(pic) && !IsSecureInputContext();
+}
+
+bool VietnameseIME::EnsureInputScopeCheckedForTextKey(
     ITfContext* pic) {
     const bool test_gate_attempted =
-        browser_input_scope_test_gate_attempted_;
-    const bool is_browser = IsBrowserProcess();
-    if (!pic || !is_browser) {
-        ClearSensitiveState(false);
-        if (is_browser) {
-            MarkBrowserInputScopeCheckPending(nullptr);
-            browser_input_scope_test_gate_attempted_ =
-                test_gate_attempted;
-        } else {
-            ResetBrowserInputScopeCheck();
-        }
+        input_scope_test_gate_attempted_;
+    if (!pic) {
+        ResetInputScopeCheck();
+        input_scope_test_gate_attempted_ = test_gate_attempted;
         return false;
     }
 
-    if (!IsBrowserInputScopeContextCurrent(pic)) {
-        ClearSensitiveState(false);
-        MarkBrowserInputScopeCheckPending(pic);
-        browser_input_scope_test_gate_attempted_ = test_gate_attempted;
+    if (!IsInputScopeContextCurrent(pic)) {
+        MarkInputScopeCheckPending(pic);
+        input_scope_test_gate_attempted_ = test_gate_attempted;
     }
-    if (!browser_input_scope_check_pending_) {
+    if (!input_scope_check_pending_) {
         return true;
     }
 
@@ -8277,30 +8281,18 @@ bool VietnameseIME::EnsureBrowserInputScopeCheckedForTextKey(
             &session_hr);
     }
 
-    const BrowserInputScopeCheckDecision decision =
-        DecideBrowserInputScopeCheck(
-            browser_input_scope_check_pending_,
-            SUCCEEDED(request_hr), SUCCEEDED(session_hr),
-            session && session->action_succeeded(),
-            WordInFlightIn(pic));
-    if (decision.clear_pending) {
-        browser_input_scope_check_pending_ = false;
-    }
-    if (decision.clear_sensitive_state) {
-        ClearSensitiveState(false);
-        MarkBrowserInputScopeCheckPending(pic);
-        browser_input_scope_test_gate_attempted_ = test_gate_attempted;
-    }
+    const bool continue_key = SUCCEEDED(request_hr) && SUCCEEDED(session_hr) &&
+        session && session->action_succeeded() &&
+        IsInputScopeContextCurrent(pic) && !input_scope_check_pending_;
 
     logger::LogFormat(
-        decision.continue_key ? logger::Level::Debug
-                              : logger::Level::Warning,
-        L"Browser input-scope key gate: request_hr=0x%08X, session_hr=0x%08X, executed=%d, continue=%d, pending=%d",
+        continue_key ? logger::Level::Debug : logger::Level::Warning,
+        L"InputScope key gate: request_hr=0x%08X, session_hr=0x%08X, executed=%d, continue=%d, pending=%d",
         request_hr, session_hr,
         session && session->action_succeeded() ? 1 : 0,
-        decision.continue_key ? 1 : 0,
-        browser_input_scope_check_pending_ ? 1 : 0);
-    return decision.continue_key;
+        continue_key ? 1 : 0,
+        input_scope_check_pending_ ? 1 : 0);
+    return continue_key;
 }
 
 // The keyboard layout under Neokey, logged each time it changes. Neokey's own
@@ -11624,7 +11616,10 @@ HRESULT VietnameseIME::ReplaceDirectInlineText(
 bool VietnameseIME::IsSecureInputContext() const noexcept {
     password_context::SecureInputDecisionInput input{};
     input.secure_desktop = logger::IsSecureDesktop();
-    input.password_input_scope = is_password_field_;
+    // Unknown after a context/focus transition is not permission to inspect
+    // typed text. The key sink refreshes the scope before NoteTypedContextKey.
+    input.password_input_scope =
+        input_scope_check_pending_ || is_password_field_;
     HWND hwnd = GetBestFocusWindow();
     input.has_window = hwnd != nullptr;
     if (!hwnd || input.secure_desktop || input.password_input_scope) {
@@ -11709,10 +11704,13 @@ STDMETHODIMP VietnameseIME::OnSetFocus(ITfDocumentMgr* pdmFocus, ITfDocumentMgr*
     // all. Focus that stays on its document is not a focus change.
     const bool browser_focus = IsBrowserProcess();
     bool focus_holds_composition = false;
-    if (browser_focus && pdmFocus && active_composition_) {
+    bool focus_holds_passive_word = false;
+    if (browser_focus && pdmFocus &&
+        (active_composition_ || passive_word_active_)) {
         ComPtr<ITfContext> focus_top;
         if (SUCCEEDED(pdmFocus->GetTop(focus_top.GetAddressOf())) && focus_top) {
             focus_holds_composition = ActiveCompositionIsIn(focus_top.Get());
+            focus_holds_passive_word = PassiveWordIsIn(focus_top.Get());
         }
     }
     // A passive word (BeginPassiveWord) has no composition to tie it to a
@@ -11723,7 +11721,7 @@ STDMETHODIMP VietnameseIME::OnSetFocus(ITfDocumentMgr* pdmFocus, ITfDocumentMgr*
         IsFocusStayingOnDocument(
             pdmFocus != nullptr,
             pdmFocus && pdmPrevFocus && IsSameComObject(pdmFocus, pdmPrevFocus),
-            focus_holds_composition || passive_word_active_);
+            focus_holds_composition || focus_holds_passive_word);
     // inline= is the word typed without a composition that a focus change
     // here clears: a MuMu report of "dấu" coming out "da6u1" reads as that
     // word lost between two keys, and this says whether a focus change did it.
@@ -11747,13 +11745,12 @@ STDMETHODIMP VietnameseIME::OnSetFocus(ITfDocumentMgr* pdmFocus, ITfDocumentMgr*
         // read again at the next key rather than carried into the next field:
         // Tab from a numeric code to a name field typed the name without
         // marks. Nothing changes while a word is in flight.
-        if (is_plain_keys_field_ && pdmFocus && !focus_holds_composition &&
-            !passive_word_active_) {
+        if ((is_plain_keys_field_ || is_password_field_) && pdmFocus &&
+            !focus_holds_composition && !focus_holds_passive_word) {
             ComPtr<ITfContext> context;
             if (SUCCEEDED(pdmFocus->GetTop(context.GetAddressOf())) &&
                 context) {
-                is_plain_keys_field_ = false;
-                MarkBrowserInputScopeCheckPending(context.Get());
+                MarkInputScopeCheckPending(context.Get());
             }
         }
         return S_OK;
@@ -11838,25 +11835,26 @@ STDMETHODIMP VietnameseIME::OnSetFocus(ITfDocumentMgr* pdmFocus, ITfDocumentMgr*
         InputScopeFocusRefreshPolicy::DeferToTextKeySyncOnly) {
         ClearSensitiveState(false);
         if (!pdmFocus) {
-            ResetBrowserInputScopeCheck();
+            ResetInputScopeCheck();
             return S_OK;
         }
 
         EnsureInkscapeSubclassed();
         ComPtr<ITfContext> context;
         if (SUCCEEDED(pdmFocus->GetTop(context.GetAddressOf())) && context) {
-            MarkBrowserInputScopeCheckPending(context.Get());
+            MarkInputScopeCheckPending(context.Get());
         } else {
-            MarkBrowserInputScopeCheckPending(nullptr);
+            MarkInputScopeCheckPending(nullptr);
         }
         return S_OK;
     }
 
-    ResetBrowserInputScopeCheck();
+    ResetInputScopeCheck();
     if (pdmFocus) {
         EnsureInkscapeSubclassed();
         ComPtr<ITfContext> context;
         if (SUCCEEDED(pdmFocus->GetTop(context.GetAddressOf())) && context) {
+            MarkInputScopeCheckPending(context.Get());
             ComPtr<EditSession> session;
             session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::CheckPassword));
             if (session) {
@@ -11880,11 +11878,11 @@ STDMETHODIMP VietnameseIME::OnPushContext(ITfContext* pic) {
         ClearSensitiveState(false);
         is_password_field_ = false;
         is_plain_keys_field_ = false;
-        MarkBrowserInputScopeCheckPending(pic);
+        MarkInputScopeCheckPending(pic);
         return S_OK;
     }
 
-    ResetBrowserInputScopeCheck();
+    MarkInputScopeCheckPending(pic);
     if (browser_url_native_mode_active_) {
         ResetDirectInlineState();
     }
@@ -11905,7 +11903,7 @@ STDMETHODIMP VietnameseIME::OnPushContext(ITfContext* pic) {
 }
 
 STDMETHODIMP VietnameseIME::OnPopContext(ITfContext* pic) {
-    ResetBrowserInputScopeCheck();
+    ResetInputScopeCheck();
     ClearSensitiveState(false);
     if (IsExcelApp()) {
         ResetExcelFormulaSession(L"pop_context");
@@ -12043,6 +12041,9 @@ STDMETHODIMP VietnameseIME::OnSetThreadFocus() {
     // The mode may have changed while the application was away - the tray
     // clicked, the hotkey pressed in another window - so the next key asks.
     tray_query_retry_tick_ = 0;
+    if (RetryAutomaticProfileRestore()) {
+        ReloadConfig();
+    }
     // Nothing is restored on purpose: the word was ended when focus left, and
     // starting the next one from scratch is what the user expects.
     //
@@ -12104,6 +12105,7 @@ STDMETHODIMP VietnameseIME::OnKillThreadFocus() {
             L"OnKillThreadFocus: composition still active after the commit "
             L"attempt; it will be revalidated when focus returns");
     }
+    ResetInputScopeCheck();
     return S_OK;
 }
 
@@ -13411,11 +13413,10 @@ STDMETHODIMP VietnameseIME::QueryRange(ITfRange* pRange, ITfRange** ppNewRange, 
     if (!pRange || !pfConvertible) return E_INVALIDARG;
     if (ppNewRange) *ppNewRange = nullptr;
     *pfConvertible = FALSE;
-    if (IsSecureInputContext()) return S_OK;
-
     ComPtr<ITfContext> context;
     HRESULT hr = pRange->GetContext(context.GetAddressOf());
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_FAIL;
+    if (!EnsureInputScopeForReconversion(context.Get())) return S_OK;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::QueryReconversionRange, 0, pRange));
     if (!session) return E_OUTOFMEMORY;
@@ -13433,10 +13434,10 @@ STDMETHODIMP VietnameseIME::QueryRange(ITfRange* pRange, ITfRange** ppNewRange, 
 STDMETHODIMP VietnameseIME::GetReconversion(ITfRange* pRange, ITfCandidateList** ppCandList) {
     if (!pRange || !ppCandList) return E_INVALIDARG;
     *ppCandList = nullptr;
-    if (IsSecureInputContext()) return E_FAIL;
     ComPtr<ITfContext> context;
     HRESULT hr = pRange->GetContext(context.GetAddressOf());
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_FAIL;
+    if (!EnsureInputScopeForReconversion(context.Get())) return E_FAIL;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::ReadReconversionText, 0, pRange));
     if (!session) return E_OUTOFMEMORY;
@@ -13449,10 +13450,11 @@ STDMETHODIMP VietnameseIME::GetReconversion(ITfRange* pRange, ITfCandidateList**
 }
 
 STDMETHODIMP VietnameseIME::Reconvert(ITfRange* pRange) {
-    if (!pRange || HasActiveComposition() || IsSecureInputContext()) return E_INVALIDARG;
+    if (!pRange || HasActiveComposition()) return E_INVALIDARG;
     ComPtr<ITfContext> context;
     HRESULT hr = pRange->GetContext(context.GetAddressOf());
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_FAIL;
+    if (!EnsureInputScopeForReconversion(context.Get())) return E_INVALIDARG;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::StartReconversion, 0, pRange));
     if (!session) return E_OUTOFMEMORY;
@@ -14291,6 +14293,11 @@ bool VietnameseIME::WantsPreviousToken() const noexcept {
 }
 
 void VietnameseIME::CheckAndReloadConfig() {
+    // Also covers hosts that resume input without a thread-focus callback.
+    if (RetryAutomaticProfileRestore()) {
+        ReloadConfig();
+        return;
+    }
     // In a packaged host the tray is asked what the mode is, since the
     // registry there may not be the one the tray writes. Asked at most every
     // half second, and at once when the application gets focus back
@@ -17080,7 +17087,57 @@ bool VietnameseIME::AskTrayToRemember(
     return vn_ime::tray_ipc::SendConfigRequest(request);
 }
 
+bool VietnameseIME::RetryAutomaticProfileRestore() {
+    if (!is_active_ || !automatic_profile_restore_.Pending()) {
+        return false;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (!automatic_profile_restore_.CanAttempt(now)) {
+        return false;
+    }
+    DWORD foreground_pid = 0;
+    const HWND foreground = ::GetForegroundWindow();
+    const DWORD foreground_tid = foreground
+        ? ::GetWindowThreadProcessId(foreground, &foreground_pid) : 0;
+    if (foreground_pid != ::GetCurrentProcessId() ||
+        foreground_tid != ::GetCurrentThreadId()) {
+        return false;
+    }
+    const std::wstring process_name = host_process_name_.empty()
+        ? GetFocusedProcessName() : host_process_name_;
+    if (!IsValidAppProfileProcessName(process_name)) {
+        return false;
+    }
+
+    automatic_profile_restore_.Attempted(now);
+    bool restored = AskTrayToRemember(
+        vn_ime::tray_ipc::RequestKind::RestoreAutomatic, process_name);
+    if (!restored && !vn_ime::tray_ipc::IsPackagedProcess()) {
+        IMEConfig config = LoadConfigFromRegistry();
+        const bool changed = RestoreAutomaticAppInputProfileOnActivate(
+            config, process_name);
+        // A missing rule, Manual Off, or disabled automatic profiles is an
+        // acknowledged no-op. A failed write still needs a later retry.
+        restored = !changed || SaveConfigToRegistry(config);
+    }
+    if (!restored) {
+        logger::LogFormat(logger::Level::Warning,
+            L"Automatic profile restore for %ls is still pending; retrying after focus or input",
+            process_name.c_str());
+        return false;
+    }
+
+    automatic_profile_restore_.Cancel();
+    tray_query_retry_tick_ = 0;
+    logger::LogFormat(logger::Level::Info,
+        L"Automatic profile restore acknowledged for %ls", process_name.c_str());
+    return true;
+}
+
 void VietnameseIME::ToggleTypingMode() {
+    // An explicit toggle supersedes a delayed activation intent, even if the
+    // tray is currently unavailable. It must not be undone by a later retry.
+    automatic_profile_restore_.Cancel();
     const std::wstring hotkey_process_name = host_process_name_.empty()
         ? GetFocusedProcessName()
         : host_process_name_;

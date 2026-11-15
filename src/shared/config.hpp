@@ -2070,20 +2070,16 @@ inline AppInputUpdateResult ApplyUserSelectedInputMode(
             return {target, false};
         }
 
-        // origin records WHO made this rule, not what it currently says. A rule
-        // the user created in the settings window is Manual for good, and
-        // choosing a mode for that app later changes its mode, not its owner.
-        //
-        // Stamping Automatic here (which is what "auto remember is on" used to
-        // do) handed the rule to the automatic machinery: the next Activate saw
-        // an Automatic Off profile, took it for a leftover, and switched the app
-        // back on for good. That is why a hand-set "Photoshop = English" worked
-        // at first and then stopped - permanently, because it was saved.
+        // An explicit choice owns the rule, including one initially learned
+        // automatically. A tray click or global hotkey never reaches the IME's
+        // local cancellation path; leaving this Automatic would let a pending
+        // activation restore undo the user's newer Off choice. Manual rules
+        // remain Manual, and their preferred input method is preserved.
         return {
             target,
             UpsertAppInputMode(
                 config.app_input_profiles, process_name, mode,
-                config.input_method, existing->origin)};
+                config.input_method, AppInputProfileOrigin::Manual)};
     }
 
     const auto method = InputMethodForAppInputMode(mode);

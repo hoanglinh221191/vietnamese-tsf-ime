@@ -43,6 +43,7 @@ bool IsExcelProcess(std::wstring_view process_name) noexcept;
 bool IsOutlookProcess(std::wstring_view process_name) noexcept;
 bool IsLibreOfficeProcess(std::wstring_view process_name) noexcept;
 bool IsAndroidEmulatorProcess(std::wstring_view process_name) noexcept;
+bool IsPdfXChangeEditor11Process(std::wstring_view process_name) noexcept;
 bool LosesInjectedKeyMarker(std::wstring_view process_name) noexcept;
 bool PacesRewrites(std::wstring_view process_name) noexcept;
 
