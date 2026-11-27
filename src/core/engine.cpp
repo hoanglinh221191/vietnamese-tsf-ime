@@ -1527,6 +1527,46 @@ std::wstring ReconstructRawKeysWithCaretEdit(
     return raw_base;
 }
 
+constexpr bool IsTelexDoubledVowelKey(wchar_t lower) noexcept {
+    return lower == L'a' || lower == L'e' || lower == L'o';
+}
+
+// A vowel given back by pressing it a third time: "ooo", "eee", "aaa" in
+// Telex keys. VNI marks with digits and has nothing to give back this way.
+bool KeysGiveBackAVowel(std::wstring_view raw, InputMethod method) noexcept {
+    if (method != InputMethod::Telex && method != InputMethod::SimpleTelex) {
+        return false;
+    }
+    for (size_t i = 2; i < raw.size(); ++i) {
+        const wchar_t lower = rules::ToLower(raw[i]);
+        if (IsTelexDoubledVowelKey(lower) &&
+            rules::ToLower(raw[i - 1]) == lower &&
+            rules::ToLower(raw[i - 2]) == lower) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The keys as typed, less the third press of each given-back vowel: what the
+// typist meant by "tweeet" is tweet.
+std::wstring KeysWithGivenBackVowelsCollapsed(std::wstring_view raw) {
+    std::wstring out;
+    out.reserve(raw.size());
+    wchar_t previous = 0;
+    size_t run = 0;
+    for (const wchar_t ch : raw) {
+        const wchar_t lower = rules::ToLower(ch);
+        run = lower == previous ? run + 1 : 1;
+        previous = lower;
+        if (run == 3 && IsTelexDoubledVowelKey(lower)) {
+            continue;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
 } // namespace
 
 SmartContextKind ClassifySmartContextToken(
@@ -2629,6 +2669,37 @@ bool Engine::DoubledKeyReachesYieldedEnglish() const {
 // English lexicon must read the same at every level - arbor, not abor at
 // Advanced alone. With correction Off every mark is on screen, so there it
 // never applies.
+// What a word with a key given back shows. Its keys, when the word was
+// already shown as keys before the key that gave it back
+// (EscapedWhileShownAsKeys); otherwise what was made of them.
+//
+// Except a vowel given back by a third press. That is how a doubled vowel of
+// English is typed - "tooo", "teeen" - and what came after it was still read
+// as Vietnamese: a w before it ư, a tone key after it a mark, a late d đ.
+// "tweeet" showed tưeet, "deeeds" deéd, "booots" boót, "dooodled" doođle;
+// of 645 English words with a doubled vowel, 418 could not be typed this way
+// and 133 not at all. Once such a word is no longer Vietnamese it shows its
+// keys, less the third press of each given-back vowel: letters had been
+// marked ("tưeet") or eaten as marks ("woood" was ood). What is on screen is
+// then what was typed, as with "grass": "keeeps" already shows keeps, and an
+// s pressed again is another s - "keeepss" is keepss, where it used to take
+// both marks back. One still Vietnamese - xoong, xoòng, đoòng, coóc - shows
+// as before. Not in free typing, where a run of several syllables is never
+// one valid syllable.
+std::wstring Engine::EscapedWordAsShown() const {
+    const bool vowel_given_back =
+        !free_typing_ && KeysGiveBackAVowel(raw_keys_, method_);
+    if (vowel_given_back && !rules::IsValidVietnamese(processed_word_, true)) {
+        return KeysWithGivenBackVowelsCollapsed(raw_keys_);
+    }
+    // Replays the word, so asked once.
+    if (EscapedWhileShownAsKeys()) {
+        return vowel_given_back ? KeysWithGivenBackVowelsCollapsed(raw_keys_)
+                                : raw_keys_;
+    }
+    return processed_word_;
+}
+
 bool Engine::EscapedWhileShownAsKeys() const {
     if (!has_escaped_ || raw_keys_.length() < 2 ||
         correction_level_ == CorrectionLevel::Off) {
@@ -2705,8 +2776,7 @@ EngineDisplayResult Engine::ComputeDisplayResult() const {
     }
 
     if (has_escaped_) {
-        display_result.text = EscapedWhileShownAsKeys() ? raw_keys_
-                                                        : processed_word_;
+        display_result.text = EscapedWordAsShown();
         return display_result;
     }
 
@@ -2801,8 +2871,12 @@ std::wstring Engine::GetPreCorrectionDisplayString() const {
         speller::EnglishProtectionDecision::PreserveRaw) {
         return DoubledKeyReachesYieldedEnglish() ? processed_word_ : raw_keys_;
     }
-    if (has_escaped_ && EscapedWhileShownAsKeys()) {
-        return raw_keys_;
+    if (has_escaped_) {
+        std::wstring shown = EscapedWordAsShown();
+        if (shown != processed_word_) {
+            return shown;
+        }
+        SecureErase(shown);
     }
     return new_style_tone_placement_
         ? processed_word_

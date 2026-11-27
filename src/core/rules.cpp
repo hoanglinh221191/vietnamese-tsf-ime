@@ -1012,7 +1012,7 @@ bool VowelGroupRequiresCoda(std::wstring_view raw_vowels) {
            raw_vowels == L"iê" || raw_vowels == L"yê" ||
            raw_vowels == L"uâ" || raw_vowels == L"uô" ||
            raw_vowels == L"ươ" || raw_vowels == L"oă" ||
-           raw_vowels == L"uyê";
+           raw_vowels == L"uyê" || raw_vowels == L"oo";
 }
 
 // Rhymes that are already closed. Those ending on a glide - the i or y of ai,
@@ -1080,8 +1080,21 @@ SyllableValidity ValidateSyllableParts(
         return SyllableValidity::Invalid;
     }
 
+    // The oo rhyme is closed by ng or c and nothing else - xoong, boong,
+    // goòng, coóc, moóc, every one the dictionary has - and its mark waits for
+    // that final. Read as any rhyme it took any final and a mark without one,
+    // so English typed with its doubled o given back still read as Vietnamese:
+    // "booots" boót, "rooooms" roóm, "booos" bóo.
+    if (raw_vowels == L"oo" && final_cons.empty() &&
+        word_tone != ToneMark::None) {
+        return SyllableValidity::Invalid;
+    }
+
     // Detailed vowel-consonant combination spelling check
     const auto coda_fits_vowels = [&raw_vowels](std::wstring_view coda) {
+        if (raw_vowels == L"oo") {
+            return coda == L"ng" || coda == L"c";
+        }
         if (coda == L"nh" || coda == L"ch") {
             return raw_vowels == L"a" || raw_vowels == L"oa" || raw_vowels == L"i" ||
                    raw_vowels == L"ê" || raw_vowels == L"uê" || raw_vowels == L"uy";

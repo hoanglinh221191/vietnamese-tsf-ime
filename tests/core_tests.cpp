@@ -10127,7 +10127,8 @@ void test_english_word_protection() {
             // However rare the syllable: these used to stay English because
             // sên, rôm, dơn, sôn and kên are uncommon, and so could not be
             // typed the standard way at all. The English word is the mark key
-            // doubled; keeps, which carries two marks, takes both or Esc.
+            // doubled. keeps gives back its e, and from there, no longer
+            // Vietnamese, it shows the keys as typed: its s is an s.
             struct RareCollision {
                 std::wstring_view keys;
                 std::wstring_view vietnamese;
@@ -10140,7 +10141,7 @@ void test_english_word_protection() {
                 {L"down", L"dơn", L"dowwn", L"down"},
                 {L"soon", L"sôn", L"sooon", L"soon"},
                 {L"keen", L"kên", L"keeen", L"keen"},
-                {L"keeps", L"kếp", L"keeepss", L"keeps"},
+                {L"keeps", L"kếp", L"keeeps", L"keeps"},
             };
             for (const RareCollision& c : rare) {
                 for (const EnglishProtectionLevel protection : {
@@ -14086,6 +14087,62 @@ void test_closed_rhymes_oo_and_khoe() {
     }
 }
 
+// A doubled vowel of English is typed by pressing it a third time, which gives
+// the circumflex back. What came after it was still read as Vietnamese - a w
+// before it ư, a tone key after it a mark, a late d đ - so 418 of the 645
+// English words with a doubled vowel could not be typed that way.
+void test_given_back_vowels() {
+    std::cout << "\nRunning test_given_back_vowels..." << std::endl;
+    for (const auto& [keys, expected] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"tweeet", L"tweet"}, {L"weeeks", L"weeks"}, {L"deeeds", L"deeds"},
+             {L"dooodled", L"doodled"}, {L"booots", L"boots"}, {L"roooms", L"rooms"},
+             {L"beeer", L"beer"}, {L"understoood", L"understood"}, {L"zooo", L"zoo"},
+             {L"waterprooof", L"waterproof"}, {L"Tweeets", L"Tweets"},
+             {L"deeed", L"deed"}, {L"dooodle", L"doodle"}, {L"tooo", L"too"},
+             {L"teeen", L"teen"}, {L"meeekness", L"meekness"}, {L"woood", L"wood"},
+             {L"keeeps", L"keeps"},
+             // What is shown is what was typed: the s pressed again is an s.
+             {L"keeepss", L"keepss"}}) {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, keys);
+        assert_eq(engine.GetDisplayString(), std::wstring(expected),
+                  "Given-back vowel, English kept: " + to_utf8(keys));
+    }
+    // The oo of Vietnamese is closed by ng or c, and stays what it was.
+    for (const auto& [keys, expected] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"xooong", L"xoong"}, {L"xooongf", L"xoòng"}, {L"khooongf", L"khoòng"},
+             {L"cooocs", L"coóc"}, {L"booong", L"boong"}, {L"dooongdf", L"đoòng"},
+             {L"mooocj", L"moọc"}}) {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, keys);
+        assert_eq(engine.GetDisplayString(), std::wstring(expected),
+                  "Given-back vowel, Vietnamese oo kept: " + to_utf8(keys));
+    }
+    using rules::SyllableValidity;
+    assert_true(rules::ValidateVietnameseSyllable(L"boót") == SyllableValidity::Invalid &&
+                    rules::ValidateVietnameseSyllable(L"roóm") == SyllableValidity::Invalid &&
+                    rules::ValidateVietnameseSyllable(L"bóo") == SyllableValidity::Invalid,
+                "oo takes no final but ng or c, and no mark without one");
+    assert_true(rules::ValidateVietnameseSyllable(L"xoo") == SyllableValidity::ValidPrefix &&
+                    rules::ValidateVietnameseSyllable(L"xoon") == SyllableValidity::ValidPrefix &&
+                    rules::ValidateVietnameseSyllable(L"xoong") == SyllableValidity::Valid &&
+                    rules::ValidateVietnameseSyllable(L"coóc") == SyllableValidity::Valid,
+                "xoo and xoon are on their way to xoong");
+    {
+        // The word is committed as shown.
+        Engine engine(InputMethod::Telex);
+        type_string(engine, L"deeeds");
+        const std::wstring raw = engine.GetRawString();
+        const std::wstring shown = engine.GetDisplayString();
+        const std::wstring pre = engine.GetPreCorrectionDisplayString();
+        const auto decision = DecideCommitTransform({raw, shown, InputMethod::Telex,
+            CorrectionLevel::Normal, L' ', false, false, false, false, 0, L"", false, pre,
+            true, engine.KeepsTypedSpelling()});
+        assert_eq(decision.text, std::wstring(L"deeds"), "deeeds commits as deeds");
+        assert_eq(pre, std::wstring(L"deeds"), "and reads deeds before correction too");
+    }
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -14188,6 +14245,7 @@ int main() {
     test_vni_digit_without_word();
     test_append_only_reconversion();
     test_closed_rhymes_oo_and_khoe();
+    test_given_back_vowels();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 
