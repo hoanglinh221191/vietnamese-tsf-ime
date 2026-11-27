@@ -13,6 +13,7 @@
 #include <vector>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <cstdio>
 #include <cwchar>
 #include "com_ptr.hpp"
@@ -346,6 +347,7 @@ struct Context final : ITfContext {
     bool fail_property = false;
     HRESULT property_result = S_OK;
     bool defer_sync = false;
+    HRESULT selection_result = S_OK;
     unsigned reads = 0;
     std::vector<vn_ime::ComPtr<ITfEditSession>> queued;
     explicit Context(InputScope scope = IS_DEFAULT) : property(scope) { range.owner = this; }
@@ -371,6 +373,7 @@ struct Context final : ITfContext {
     }
     HRESULT STDMETHODCALLTYPE InWriteSession(TfClientId, BOOL* value) override { *value = FALSE; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG count, TF_SELECTION* selection, ULONG* fetched) override {
+        if (FAILED(selection_result)) { *fetched = 0; return selection_result; }
         *fetched = count ? 1 : 0;
         if (count) { selection->range = &range; range.AddRef(); selection->style = {TF_AE_NONE, FALSE}; }
         return S_OK;
@@ -481,6 +484,14 @@ struct ImeOwner {
     vn_ime::VietnameseIME* operator->() const { return value; }
 };
 
+// Stands in for UI Automation's IsPassword, and counts how often it is asked.
+namespace uia_probe {
+inline unsigned calls = 0;
+inline std::optional<bool> answer;
+std::optional<bool> Probe() { ++calls; return answer; }
+void Reset(std::optional<bool> value) { calls = 0; answer = value; }
+}  // namespace uia_probe
+
 void TestScopeFixture() {
     fixture::Reset();
     Context number(IS_NUMBER);
@@ -568,30 +579,43 @@ void TestReentrantScopeRead() {
            "focus change during GetValue rejects the old result after COM returns");
 }
 
+// A field TSF gives no input scope for - the read refused, only queued, or run
+// and failed - is asked through UI Automation once, and typed as ordinary text
+// when nothing answers (the choice made for Word and Notepad, which blocked
+// every key). A TSF read that runs later still settles the field.
 void TestRefusedAndPendingScopeReads() {
     fixture::Reset();
     Context context;
     ImeOwner ime;
+    ime->focused_is_password_probe_ = &uia_probe::Probe;
+    uia_probe::Reset(std::nullopt);
     context.refuse_sync = context.refuse_async = true;
-    BOOL eaten = TRUE;
+    BOOL eaten = FALSE;
     ime->OnTestKeyDown(&context, 'A', 0, &eaten);
-    Expect(!eaten && context.reads == 1, "first standalone key passes through a refused scope read");
-    Expect(ime->input_scope_check_pending_ && ime->IsSecureInputContext() &&
-           !ime->engine_.HasPendingRaw(), "refused read stays unknown without accumulating typed text");
-    const unsigned reads = context.reads;
+    // At least two requests: the immediate read, and the same read asked for
+    // again without insisting on now - which this host refuses as well. The
+    // key then goes on, and may ask the host for more.
+    Expect(context.reads >= 2 && uia_probe::calls == 1,
+           "a refused read is asked again, and the field is asked through UI Automation");
+    Expect(!ime->input_scope_check_pending_ && !ime->IsSecureInputContext(),
+           "nothing answered: the field is typed as ordinary text");
     ime->OnKeyDown(&context, 'A', 0, &eaten);
-    Expect(!eaten && context.reads == reads, "action sink does not repeat the refused read for the same key");
+    Expect(uia_probe::calls == 1, "UI Automation is asked once per field, not per key");
     context.refuse_sync = context.refuse_async = false;
-    Expect(ime->EnsureInputScopeForKey(&context, 'A', true), "next standalone key retries the previously refused read");
-    Expect(!ime->input_scope_check_pending_ && !ime->IsSecureInputContext(), "retry recovers ordinary typing");
+    Expect(ime->EnsureInputScopeForKey(&context, 'A', true), "the next key types");
+    Expect(!ime->input_scope_check_pending_ && !ime->IsSecureInputContext(), "and stays ordinary text");
 
+    uia_probe::Reset(true);
     ime->MarkInputScopeCheckPending(&context);
     context.defer_sync = true;
-    Expect(!ime->EnsureInputScopeCheckedForTextKey(&context), "queued-only read is not treated as an executed result");
-    Expect(ime->input_scope_check_pending_ && ime->IsSecureInputContext(), "queued-only read stays fail closed");
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&context) && ime->IsSecureInputContext() &&
+               uia_probe::calls == 1,
+           "queued-only read: UI Automation's password answer holds until the read runs");
     context.defer_sync = false;
     context.RunQueued();
-    Expect(!ime->input_scope_check_pending_, "current deferred result can settle the scope");
+    Expect(!ime->input_scope_check_pending_ && !ime->is_password_field_ &&
+               !ime->IsSecureInputContext(),
+           "the TSF read settles the field when it runs");
 
     for (const HRESULT unavailable : {E_NOTIMPL, E_NOINTERFACE}) {
         ime->MarkInputScopeCheckPending(&context);
@@ -600,9 +624,120 @@ void TestRefusedAndPendingScopeReads() {
                "host without input scope support can still type");
     }
     context.property_result = E_FAIL;
+    uia_probe::Reset(std::nullopt);
     ime->MarkInputScopeCheckPending(&context);
-    Expect(!ime->EnsureInputScopeCheckedForTextKey(&context) && ime->IsSecureInputContext(),
-           "transient property failure is not confused with unsupported scopes");
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&context) && !ime->IsSecureInputContext() &&
+               uia_probe::calls == 1,
+           "a failed read nothing else can answer is typed as ordinary text");
+    uia_probe::Reset(true);
+    ime->MarkInputScopeCheckPending(&context);
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&context) && ime->IsSecureInputContext(),
+           "a failed read where UI Automation reports a password stays secure");
+    uia_probe::Reset(false);
+    ime->MarkInputScopeCheckPending(&context);
+    Expect(ime->EnsureInputScopeCheckedForTextKey(&context) && !ime->IsSecureInputContext(),
+           "a failed read where UI Automation reports ordinary text types");
+}
+
+// Opera, the new Outlook and WhatsApp refused the immediate read now and then
+// while focus moved, and four keys in a row reached Opera unmarked. The read is
+// queued and still settles the field when it runs; meanwhile UI Automation is
+// asked, and here it does not answer, so the key is typed.
+void TestRefusedReadIsAskedAgain() {
+    for (const InputScope scope : {IS_DEFAULT, IS_PASSWORD}) {
+        fixture::Reset();
+        Context context(scope);
+        ImeOwner ime;
+        ime->focused_is_password_probe_ = &uia_probe::Probe;
+        uia_probe::Reset(std::nullopt);
+        ime->MarkInputScopeCheckPending(&context);
+        context.refuse_sync = true;
+        BOOL eaten = FALSE;
+        ime->OnTestKeyDown(&context, 'A', 0, &eaten);
+        Expect(!context.queued.empty(),
+               "a refused read is asked for again without insisting on now");
+        Expect(!ime->input_scope_check_pending_ && !ime->IsSecureInputContext(),
+               "meanwhile nothing answered, so the field is typed as ordinary text");
+        context.RunQueued();
+        Expect(!ime->input_scope_check_pending_, "the queued read settles the scope");
+        Expect(ime->is_password_field_ == (scope == IS_PASSWORD) &&
+                   ime->IsSecureInputContext() == (scope == IS_PASSWORD),
+               "a password field is still found by the queued read");
+        const unsigned reads = context.reads;
+        Expect(ime->EnsureInputScopeForKey(&context, 'B', true) && context.reads == reads,
+               "the next key uses the queued answer without reading again");
+    }
+
+    fixture::Reset();
+    Context context;
+    ImeOwner ime;
+    ime->focused_is_password_probe_ = &uia_probe::Probe;
+    uia_probe::Reset(std::nullopt);
+    ime->MarkInputScopeCheckPending(&context);
+    context.refuse_sync = true;
+    BOOL eaten = TRUE;
+    ime->OnTestKeyDown(&context, 'A', 0, &eaten);
+    ime->MarkInputScopeCheckPending(&context);
+    context.RunQueued();
+    Expect(ime->input_scope_check_pending_ && ime->IsSecureInputContext(),
+           "a queued read from before a focus change is discarded");
+}
+
+// Word's document answered TS_E_NOSELECTION before its caret was placed. The
+// scope is then read from the start of the document, not left unknown.
+void TestNoSelectionStillReadsScope() {
+    for (const InputScope scope : {IS_DEFAULT, IS_PASSWORD}) {
+        fixture::Reset();
+        Context context(scope);
+        context.selection_result = TS_E_NOSELECTION;
+        ImeOwner ime;
+        ime->MarkInputScopeCheckPending(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context),
+               "no selection yet: the scope is read from the start of the document");
+        Expect(ime->is_password_field_ == (scope == IS_PASSWORD) &&
+                   ime->IsSecureInputContext() == (scope == IS_PASSWORD),
+               "a password field read that way is still a password field");
+    }
+}
+
+// Word's document and Windows 11's Notepad failed every scope read with
+// E_FAIL. Word's document is ordinary text without asking anyone. Notepad's
+// RichEdit is asked the password question itself, and the fixture's window
+// cannot answer, so it stays secure. A browser is asked through UI Automation:
+// its answer is used, and with no answer the field is typed.
+void TestFailedScopeReadByWindow() {
+    struct Case {
+        const wchar_t* process;
+        const wchar_t* window;
+        std::optional<bool> uia;
+        bool secure;
+        unsigned uia_calls;
+        const char* what;
+    };
+    for (const Case& c : {Case{L"winword.exe", L"_WwG", std::nullopt, false, 0,
+                               "Word's document types after a failed read"},
+                          Case{L"notepad.exe", L"RichEditD2DPT", std::nullopt, true, 0,
+                               "Notepad's RichEdit still answers the password question"},
+                          Case{L"opera.exe", L"Chrome_WidgetWin_1", true, true, 1,
+                               "a browser field UI Automation calls a password stays secure"},
+                          Case{L"opera.exe", L"Chrome_WidgetWin_1", false, false, 1,
+                               "a browser field UI Automation calls ordinary text types"},
+                          Case{L"opera.exe", L"Chrome_WidgetWin_1", std::nullopt, false, 1,
+                               "a browser field nothing answers for is typed and logged"}}) {
+        fixture::Reset();
+        fixture::process_name = c.process;
+        fixture::window_class = c.window;
+        Context context;
+        context.property.fail_value = true;
+        ImeOwner ime;
+        ime->focused_is_password_probe_ = &uia_probe::Probe;
+        uia_probe::Reset(c.uia);
+        ime->MarkInputScopeCheckPending(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
+                   ime->IsSecureInputContext() == c.secure &&
+                   uia_probe::calls == c.uia_calls,
+               c.what);
+    }
 }
 
 void TestRepeatedBrowserFocusPreservesWord() {
@@ -652,9 +787,11 @@ void TestReconversionScopePreflight() {
     Expect(FAILED(ime->Reconvert(&password.range)), "reconversion apply rejects password scope");
     focused.context = &ordinary;
     ordinary.refuse_sync = true;
+    ime->focused_is_password_probe_ = &uia_probe::Probe;
+    uia_probe::Reset(true);
     ime->MarkInputScopeCheckPending(&ordinary);
-    Expect(FAILED(ime->Reconvert(&ordinary.range)) && ime->input_scope_check_pending_,
-           "reconversion apply remains fail closed when scope read is refused");
+    Expect(FAILED(ime->Reconvert(&ordinary.range)) && ime->is_password_field_,
+           "a refused read where UI Automation reports a password still refuses reconversion");
 }
 
 void OffProfile(vn_ime::AppInputProfileOrigin origin) {
@@ -814,6 +951,9 @@ int main() {
     TestLateScopeRead();
     TestReentrantScopeRead();
     TestRefusedAndPendingScopeReads();
+    TestRefusedReadIsAskedAgain();
+    TestNoSelectionStillReadsScope();
+    TestFailedScopeReadByWindow();
     TestRepeatedBrowserFocusPreservesWord();
     TestReconversionScopePreflight();
     TestRestoreAfterBackgroundActivation();

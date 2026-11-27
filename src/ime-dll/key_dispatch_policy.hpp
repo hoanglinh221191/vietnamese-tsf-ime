@@ -2,7 +2,34 @@
 
 #include <windows.h>
 
+#include <string_view>
+
+#include "password_context_policy.hpp"
+
 namespace vn_ime {
+
+// Where an input scope read that the host ran but failed is taken as ordinary
+// text. A failed read otherwise leaves the check pending and gives each key to
+// the host as typed until a read succeeds, and in these windows none ever did:
+// not one word came out Vietnamese.
+//
+// - Word's document, the _WwG window (classic Outlook composes mail in it
+//   too), failing GetValue with E_FAIL on two machines. It never holds a
+//   password.
+// - A window that answers for itself whether it is a password field - an Edit
+//   or a RichEdit, Windows 11's Notepad (RichEditD2DPT) among them, which
+//   failed GetValue the same way. IsSecureInputContext still asks it
+//   (ES_PASSWORD, EM_GETPASSWORDCHAR) before any key is typed, and treats a
+//   window that does not answer as a password field, so the read failing
+//   costs no password its protection.
+//
+// Anywhere else - a browser, a WinUI box - the field is asked through UI
+// Automation instead (VietnameseIME::ResolveInputScopeWithoutRead).
+inline bool InputScopeFailureMeansOrdinaryText(
+    std::wstring_view focus_class) noexcept {
+    return focus_class == L"_WwG" ||
+           password_context::SupportsPasswordCharacterMessage(focus_class);
+}
 
 // Whether an edit session asked of the host will run: the request was taken
 // and the session did not fail. TF_S_ASYNC - queued to run as soon as the

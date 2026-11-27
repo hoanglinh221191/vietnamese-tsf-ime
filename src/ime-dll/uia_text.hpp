@@ -226,4 +226,26 @@ inline std::optional<std::wstring> FocusedClassName() {
                         name.value ? ::SysStringLen(name.value) : 0);
 }
 
+// Whether the focused element is a password field, as UI Automation reports
+// it - the property screen readers rely on to keep a password unread, so
+// browsers, WinUI, WPF and Word all keep it right. Asked only when the field's
+// input scope could not be read, and once per field (see
+// VietnameseIME::ResolveInputScopeWithoutRead). Nothing when UI Automation
+// does not answer.
+inline std::optional<bool> FocusedIsPassword() {
+    IUIAutomation* automation = detail::ThreadAutomation();
+    if (!automation) {
+        return std::nullopt;
+    }
+    detail::Released<IUIAutomationElement> element;
+    if (FAILED(automation->GetFocusedElement(&element.ptr)) || !element) {
+        return std::nullopt;
+    }
+    BOOL is_password = FALSE;
+    if (FAILED(element->get_CurrentIsPassword(&is_password))) {
+        return std::nullopt;
+    }
+    return is_password != FALSE;
+}
+
 } // namespace vn_ime::uia

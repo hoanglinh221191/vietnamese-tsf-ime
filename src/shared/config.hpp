@@ -2348,6 +2348,29 @@ inline bool ShouldUseNotepadPlusPlusDirectInline(std::wstring_view process_name,
     return normalized_class == L"edit" || normalized_class == L"scintilla";
 }
 
+// Notepad as it was before Windows 11: one multi-line Edit control. A
+// composition there is drawn in a window of its own over the text after the
+// caret, and the word only goes into the text when it ends. A user typing in
+// the middle of a line saw "thiếu" cover the "dữ" after it until Space, and a
+// click elsewhere carried the unfinished word to the new place. Written
+// straight into the Edit, as Notepad++'s boxes are, the word is part of the
+// text as it is typed. Windows 11's Notepad types into a RichEditD2DPT window,
+// not an Edit, and keeps its composition. "notepad.exe:composition" in the
+// direct-app list brings the composition back here too.
+inline bool ShouldUseClassicNotepadDirectInline(
+    std::wstring_view process_name, std::wstring_view class_name) {
+    if (NormalizeProcessName(std::wstring(process_name)) != L"notepad.exe") {
+        return false;
+    }
+    std::wstring normalized_class(class_name);
+    for (wchar_t& c : normalized_class) {
+        if (c >= L'A' && c <= L'Z') {
+            c = c - L'A' + L'a';
+        }
+    }
+    return normalized_class == L"edit";
+}
+
 inline bool ShouldCommitNotepadPlusPlusDirectInlineBoundary(
     std::wstring_view process_name,
     std::wstring_view class_name,

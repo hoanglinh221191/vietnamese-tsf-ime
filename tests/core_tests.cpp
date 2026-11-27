@@ -2396,6 +2396,15 @@ void test_app_blocklist_config_helpers() {
                 "Notepad++ Find/Replace direct inline commits native space boundary");
     assert_true(!vn_ime::ShouldCommitNotepadPlusPlusDirectInlineBoundary(L"notepad++.exe", L"Scintilla", L'a'),
                 "Notepad++ direct inline letters are not commit boundaries");
+    // Notepad before Windows 11 drew a composition over the text after the
+    // caret; its Edit is written into directly. Windows 11's RichEdit is not.
+    assert_true(vn_ime::ShouldUseClassicNotepadDirectInline(L"notepad.exe", L"Edit") &&
+                    vn_ime::ShouldUseClassicNotepadDirectInline(L"C:\\Windows\\System32\\NOTEPAD.EXE", L"edit"),
+                "Classic Notepad's Edit is written into directly");
+    assert_true(!vn_ime::ShouldUseClassicNotepadDirectInline(L"notepad.exe", L"RichEditD2DPT") &&
+                    !vn_ime::ShouldUseClassicNotepadDirectInline(L"notepad++.exe", L"Edit") &&
+                    !vn_ime::ShouldUseClassicNotepadDirectInline(L"notepad.exe", L"ComboBox"),
+                "Only classic Notepad's Edit: not Windows 11's Notepad, not Notepad++");
     assert_true(!vn_ime::ShouldCommitNotepadPlusPlusDirectInlineBoundary(L"notepad.exe", L"Edit", L' '),
                 "Plain Notepad space keeps existing behavior");
     assert_true(vn_ime::CanContinueScintillaDirectInline(true, 10, 16, 16),
@@ -13807,6 +13816,24 @@ void test_key_held_for_commit_replay() {
                 "A key eaten for another reason is not affected");
     assert_true(!EatsKeyHeldForCommitReplay(false, false, true),
                 "A key the host gets anyway stays the host's");
+
+    // Word's document and Windows 11's Notepad failed every input scope read,
+    // and no word typed there came out Vietnamese. A failed read is ordinary
+    // text in Word's document, which never takes a password, and in a window
+    // that answers the password question itself (Edit, RichEdit). Anywhere
+    // else - a browser, a WinUI box - it stays pending as before.
+    for (const wchar_t* text : {L"_WwG", L"RichEditD2DPT", L"Edit", L"RICHEDIT50W"}) {
+        assert_true(vn_ime::InputScopeFailureMeansOrdinaryText(text),
+                    "A failed scope read is ordinary text in Word or a window that answers for itself");
+    }
+    for (const wchar_t* other : {L"Chrome_WidgetWin_1", L"InputSiteWindowClass",
+                                 L"Windows.UI.Input.InputSite.WindowClass",
+                                 L"_wwg", L"_WwG2", L""}) {
+        assert_true(!vn_ime::InputScopeFailureMeansOrdinaryText(other),
+                    "Anywhere else a failed scope read stays pending");
+    }
+    assert_true(vn_ime::password_context::SupportsPasswordCharacterMessage(L"RichEditD2DPT"),
+                "Windows 11's Notepad is asked whether it is a password field");
 }
 
 // Review of 24/10, R3: the Enter held back 60 ms for a page to catch up went

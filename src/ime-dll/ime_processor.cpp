@@ -2147,16 +2147,21 @@ public:
             bool password = false;
             bool plain_keys = false;
             // Hosts that do not implement input scopes still support ordinary
-            // typing. A transient failure is different: leave the check pending
-            // and pass text to the host until a later read succeeds.
+            // typing. Any other failure leaves the check pending, and the key
+            // that finds it so settles the field another way
+            // (ResolveInputScopeWithoutRead).
             const auto scope_unavailable = [](HRESULT hr) {
                 return hr == E_NOTIMPL || hr == E_NOINTERFACE;
             };
+            // Which call a failed read stopped at, for the log: Word's
+            // document began failing every read without saying where.
+            const wchar_t* failed_step = L"none";
             const auto read_scope = [&]() -> HRESULT {
                 ComPtr<ITfReadOnlyProperty> prop;
                 HRESULT hr = pic_->GetAppProperty(
                     GUID_PROP_INPUTSCOPE_LOCAL, prop.GetAddressOf());
                 if (scope_unavailable(hr)) return S_OK;
+                failed_step = L"GetAppProperty";
                 if (FAILED(hr)) return hr;
                 if (!prop) return S_OK;
 
@@ -2165,11 +2170,25 @@ public:
                 ULONG fetched = 0;
                 hr = pic_->GetSelection(
                     ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
+                failed_step = L"GetSelection";
+                // No selection yet: Word's document answers this before its
+                // caret is placed. The start of the document carries the
+                // same scopes, as when no selection is fetched, so the scope
+                // is still read rather than left unknown.
+                if (hr == TS_E_NOSELECTION) {
+                    if (sel.range) {
+                        sel.range->Release();
+                        sel.range = nullptr;
+                    }
+                    hr = S_OK;
+                    fetched = 0;
+                }
                 if (FAILED(hr) && !scope_unavailable(hr)) return hr;
                 if (SUCCEEDED(hr) && fetched > 0 && sel.range) {
                     range.Attach(sel.range);
                 } else {
                     hr = pic_->GetStart(ec, range.GetAddressOf());
+                    failed_step = L"GetStart";
                     if (FAILED(hr)) return hr;
                 }
                 if (!range) return E_FAIL;
@@ -2177,15 +2196,18 @@ public:
                 VARIANT var;
                 VariantInit(&var);
                 hr = prop->GetValue(ec, range.Get(), &var);
+                failed_step = L"GetValue";
                 if (SUCCEEDED(hr) && var.vt == VT_UNKNOWN && var.punkVal) {
                     ComPtr<ITfInputScope> input_scope;
                     hr = var.punkVal->QueryInterface(
                         IID_ITfInputScope_LOCAL,
                         reinterpret_cast<void**>(input_scope.GetAddressOf()));
+                    failed_step = L"QueryInterface(ITfInputScope)";
                     if (SUCCEEDED(hr) && input_scope) {
                         InputScope* scopes = nullptr;
                         UINT count = 0;
                         hr = input_scope->GetInputScopes(&scopes, &count);
+                        failed_step = L"GetInputScopes";
                         if (SUCCEEDED(hr) && (count == 0 || scopes)) {
                             for (UINT i = 0; i < count; ++i) {
                                 logger::LogFormat(logger::Level::Info,
@@ -2203,14 +2225,34 @@ public:
                 VariantClear(&var);
                 return scope_unavailable(hr) ? S_OK : hr;
             };
-            const HRESULT scope_hr = read_scope();
+            HRESULT scope_hr = read_scope();
+            if (FAILED(scope_hr)) {
+                const std::wstring focus_class =
+                    GetClassNameOrEmpty(GetBestFocusWindow());
+                if (vn_ime::InputScopeFailureMeansOrdinaryText(focus_class)) {
+                    logger::LogFormat(logger::Level::Info,
+                        L"InputScope: read failed at %ls hr=0x%08X in %ls; "
+                        L"taken as ordinary text",
+                        failed_step, scope_hr, focus_class.c_str());
+                    password = false;
+                    plain_keys = false;
+                    scope_hr = S_OK;
+                } else if (ime_->CanApplyInputScopeResult(
+                               pic_, input_scope_generation_)) {
+                    // Kept for the key that settles the field another way
+                    // (ResolveInputScopeWithoutRead) and says why in the log.
+                    ime_->input_scope_failure_hr_ = scope_hr;
+                    ime_->input_scope_failure_step_ = failed_step;
+                }
+            }
             // Reading a host property can re-enter TSF. Check ownership again
             // before publishing either flag, including an ordinary-text result.
             if (FAILED(scope_hr) ||
                 !ime_->CanApplyInputScopeResult(pic_, input_scope_generation_)) {
                 logger::LogFormat(logger::Level::Warning,
-                    L"InputScope: read not applied hr=0x%08X generation=%llu",
-                    scope_hr, input_scope_generation_);
+                    L"InputScope: read not applied hr=0x%08X step=%ls generation=%llu",
+                    scope_hr, FAILED(scope_hr) ? failed_step : L"none",
+                    input_scope_generation_);
                 return S_OK;
             }
             ime_->SetPasswordField(password);
@@ -8168,6 +8210,8 @@ void VietnameseIME::MarkInputScopeCheckPending(
     ++input_scope_generation_;
     input_scope_check_pending_ = true;
     input_scope_test_gate_attempted_ = false;
+    input_scope_failure_hr_ = S_OK;
+    input_scope_failure_step_ = L"not read";
     is_password_field_ = false;
     is_plain_keys_field_ = false;
     // AddRef the incoming context before releasing the previous one: callers
@@ -8269,6 +8313,7 @@ bool VietnameseIME::EnsureInputScopeCheckedForTextKey(
         return true;
     }
 
+    const ULONGLONG generation = input_scope_generation_;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(
         this, pic, EditAction::CheckPassword));
@@ -8281,18 +8326,126 @@ bool VietnameseIME::EnsureInputScopeCheckedForTextKey(
             &session_hr);
     }
 
-    const bool continue_key = SUCCEEDED(request_hr) && SUCCEEDED(session_hr) &&
+    // The host would not let the scope be read at once. Opera, the new
+    // Outlook and WhatsApp did that now and then while focus was moving, and
+    // nothing asked again until a later key: four keys in a row reached Opera
+    // unmarked. The read is asked for again without insisting on now, so the
+    // TSF answer still comes; it is bound to this generation like every read,
+    // and a focus change before it runs discards it.
+    const bool refused_now = session && !session->action_executed() &&
+        (FAILED(request_hr) || FAILED(session_hr));
+    HRESULT retry_request_hr = S_FALSE;
+    HRESULT retry_session_hr = S_FALSE;
+    if (refused_now) {
+        retry_session_hr = E_FAIL;
+        retry_request_hr = pic->RequestEditSession(
+            client_id_, session.Get(), TF_ES_READ, &retry_session_hr);
+    }
+    const bool accepted =
+        (SUCCEEDED(request_hr) && SUCCEEDED(session_hr)) ||
+        (refused_now && SUCCEEDED(retry_request_hr) &&
+         SUCCEEDED(retry_session_hr));
+    bool continue_key = accepted &&
         session && session->action_succeeded() &&
         IsInputScopeContextCurrent(pic) && !input_scope_check_pending_;
 
+    // No TSF answer for this field: refused, only queued, or run and failed.
+    // The field is settled another way rather than every key going to the
+    // host as typed (ResolveInputScopeWithoutRead). Only for this same
+    // generation: one that changed while the host was asked is read afresh.
+    bool settled_without_read = false;
+    if (!continue_key && session && input_scope_check_pending_ &&
+        input_scope_generation_ == generation &&
+        IsInputScopeContextCurrent(pic)) {
+        if (!session->action_executed()) {
+            input_scope_failure_step_ = refused_now ? L"refused" : L"queued";
+            input_scope_failure_hr_ = FAILED(request_hr) ? request_hr : session_hr;
+        }
+        continue_key = ResolveInputScopeWithoutRead(pic);
+        settled_without_read = continue_key;
+    }
+
     logger::LogFormat(
         continue_key ? logger::Level::Debug : logger::Level::Warning,
-        L"InputScope key gate: request_hr=0x%08X, session_hr=0x%08X, executed=%d, continue=%d, pending=%d",
+        L"InputScope key gate: request_hr=0x%08X, session_hr=0x%08X, executed=%d, continue=%d, pending=%d, "
+        L"retry_request_hr=0x%08X, retry_session_hr=0x%08X, settled_without_read=%d",
         request_hr, session_hr,
         session && session->action_succeeded() ? 1 : 0,
         continue_key ? 1 : 0,
-        input_scope_check_pending_ ? 1 : 0);
+        input_scope_check_pending_ ? 1 : 0,
+        retry_request_hr, retry_session_hr,
+        settled_without_read ? 1 : 0);
     return continue_key;
+}
+
+// A field whose input scope TSF could not give. In order:
+//
+// - Word's document, or a window that answers for itself whether it is a
+//   password field (Edit, RichEdit): typed as ordinary text, and
+//   IsSecureInputContext still asks the window (ES_PASSWORD,
+//   EM_GETPASSWORDCHAR) before any key is typed.
+// - Anything else is asked through UI Automation whether it is a password
+//   field, once per field: it is slow, and Chromium builds its accessibility
+//   tree for whoever asks. Its answer is used as the input scope would be.
+// - If nothing answers, the field is typed as ordinary text and the log says
+//   so in a warning - the choice made for these fields, rather than every key
+//   going to the host unmarked as it did, in Word and Notepad, after the
+//   unanswered read began to block typing (22940e3).
+//
+// A TSF read still queued for this field settles it again when it runs.
+bool VietnameseIME::ResolveInputScopeWithoutRead(ITfContext* pic) {
+    if (!pic || !IsInputScopeContextCurrent(pic)) {
+        return false;
+    }
+    if (!input_scope_check_pending_) {
+        return true;
+    }
+    const ULONGLONG generation = input_scope_generation_;
+    const std::wstring focus_class = GetClassNameOrEmpty(GetBestFocusWindow());
+    bool password = false;
+    const wchar_t* source = nullptr;
+    if (vn_ime::InputScopeFailureMeansOrdinaryText(focus_class)) {
+        source = L"the window itself";
+    } else {
+        if (uia_password_generation_ != generation) {
+            uia_password_answer_ = focused_is_password_probe_
+                ? focused_is_password_probe_()
+                : uia::FocusedIsPassword();
+            uia_password_generation_ = generation;
+        }
+        // UI Automation can pump messages. A focus change while it ran makes
+        // its answer another field's; that field is read on its own key.
+        if (input_scope_generation_ != generation ||
+            !IsInputScopeContextCurrent(pic)) {
+            return false;
+        }
+        if (uia_password_answer_.has_value()) {
+            password = *uia_password_answer_;
+            source = L"UI Automation";
+        }
+    }
+
+    SetPasswordField(password);
+    SetPlainKeysField(false);
+    input_scope_check_pending_ = false;
+    if (source) {
+        logger::LogFormat(logger::Level::Info,
+            L"InputScope: not read (%ls, hr=0x%08X) in %ls; %ls says password=%d",
+            input_scope_failure_step_, input_scope_failure_hr_,
+            focus_class.empty() ? L"<no class>" : focus_class.c_str(),
+            source, password ? 1 : 0);
+    } else {
+        logger::LogFormat(logger::Level::Warning,
+            L"InputScope: not read (%ls, hr=0x%08X) in %ls, and UI Automation "
+            L"did not answer: nothing could say whether this field takes a "
+            L"password. Typed as ordinary text.",
+            input_scope_failure_step_, input_scope_failure_hr_,
+            focus_class.empty() ? L"<no class>" : focus_class.c_str());
+    }
+    if (password && HasActiveComposition()) {
+        QueueFinishCompositionAsShown();
+    }
+    return true;
 }
 
 // The keyboard layout under Neokey, logged each time it changes. Neokey's own
@@ -9482,9 +9635,12 @@ bool VietnameseIME::IsNotepadPlusPlusDirectInlineFocused() const {
         if (mode == DirectAppMode::Inline) {
             return class_name == L"Scintilla" || class_name == L"Edit";
         }
+        // Listed with another mode - "notepad.exe:composition" among them -
+        // the user's word stands over the built-in choice below.
+        return false;
     }
-    
-    return false;
+
+    return ShouldUseClassicNotepadDirectInline(process_name, class_name);
 }
 
 bool VietnameseIME::IsCustomDirectApp(DirectAppMode* mode) const {

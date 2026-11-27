@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <msctf.h>
 #include <atomic>
+#include <optional>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -552,6 +553,11 @@ private:
     bool CanApplyInputScopeResult(
         ITfContext* pic, ULONGLONG generation) const noexcept;
     bool EnsureInputScopeCheckedForTextKey(ITfContext* pic);
+    // When a key finds the field's input scope still unread - the host refused
+    // the read, only queued it, or ran it and failed - the field is asked
+    // another way, and if nothing answers it is typed as ordinary text and the
+    // log says so. See the definition.
+    bool ResolveInputScopeWithoutRead(ITfContext* pic);
     bool EnsureInputScopeForKey(ITfContext* pic, WPARAM key, bool test_sink);
     bool EnsureInputScopeForReconversion(ITfContext* pic);
     bool IsExcelApp() const;
@@ -1050,6 +1056,16 @@ private:
     bool input_scope_check_pending_ = true;
     bool input_scope_test_gate_attempted_ = false;
     ComPtr<ITfContext> input_scope_context_;
+    // How the last read of this generation failed, for the log line that says
+    // a field was typed without an answer.
+    HRESULT input_scope_failure_hr_ = S_OK;
+    const wchar_t* input_scope_failure_step_ = L"not read";
+    // UI Automation's answer, asked at most once per generation: it is slow,
+    // and Chromium turns on its accessibility tree for whoever asks.
+    ULONGLONG uia_password_generation_ = 0;
+    std::optional<bool> uia_password_answer_;
+    // Stands in for uia::FocusedIsPassword in tests.
+    std::optional<bool> (*focused_is_password_probe_)() = nullptr;
     DWORD text_edit_cookie_ = 0;
     ComPtr<ITfContext> selection_context_;
     void UnadviseSelectionSink();

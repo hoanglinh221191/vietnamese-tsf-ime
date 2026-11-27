@@ -31,7 +31,9 @@ inline bool SupportsPasswordCharacterMessage(
            EqualsIgnoreCase(class_name, L"RichEdit50A") ||
            EqualsIgnoreCase(class_name, L"RichEdit50W") ||
            EqualsIgnoreCase(class_name, L"RichEdit60A") ||
-           EqualsIgnoreCase(class_name, L"RichEdit60W");
+           EqualsIgnoreCase(class_name, L"RichEdit60W") ||
+           // The RichEdit Windows 11's Notepad types into.
+           EqualsIgnoreCase(class_name, L"RichEditD2DPT");
 }
 
 struct SecureInputDecisionInput {
