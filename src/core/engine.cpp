@@ -1155,14 +1155,19 @@ ProcessedResult ProcessRawKeys(const std::wstring& raw, InputMethod method,
 free_typing::Composition ComposeRun(const std::wstring& raw, InputMethod method,
                                     CorrectionLevel correction_level,
                                     bool* any_escaped = nullptr) {
-    return free_typing::Compose(raw, [&](const std::wstring& segment) {
-        ProcessedResult piece =
-            ProcessRawKeys(segment, method, correction_level);
-        if (any_escaped) {
-            *any_escaped = *any_escaped || piece.has_escaped;
-        }
-        return std::move(piece.word);
-    });
+    return free_typing::Compose(
+        raw,
+        [&](const std::wstring& segment) {
+            ProcessedResult piece =
+                ProcessRawKeys(segment, method, correction_level);
+            if (any_escaped) {
+                *any_escaped = *any_escaped || piece.has_escaped;
+            }
+            return std::move(piece.word);
+        },
+        [](const std::wstring& first, const std::wstring& second) {
+            return speller::HasVietnameseBigramGrowingInto(first, second);
+        });
 }
 
 // A composition holds the keys of every syllable and what each made.

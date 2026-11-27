@@ -75,9 +75,93 @@ bool ReplacesSettledTone(const std::wstring& before, const std::wstring& after) 
     return settled != ToneMark::None && ToneOf(after) != settled;
 }
 
+// s, r and x are tone keys and letters a syllable begins with. Where one ends
+// a syllable and the next begins with a vowel, the keys read both ways -
+// "phaansoos" is phấn ố and it is phân số - and the split, going left to
+// right, always took the key as the tone: dân số came out dấnố, danh sách
+// dánhách, cho rằng chórằng. The keys cannot say which was meant. Which pair
+// the language uses can, so the key moves to the syllable after it when the
+// corpus has that pair and not the one the split made, and stays otherwise:
+// "tuaansanh" is Tuấn Anh, the pair the corpus has.
+//
+// The second syllable is matched by what it can still grow into, so the
+// reading is taken while it is being typed and holds as it grows - phânso,
+// phânsô, phânsố - and a Backspace comes back to the reading it left.
+//
+// A tone key typed twice is the typist answering: the second one starts the
+// next syllable and the tone stays, as it always has - "phaanssoos" is
+// phấnsố, "mowrroongj" mởrộng. Nothing is moved there.
+//
+// A key moves only when taking it away takes away the tone and nothing else,
+// which leaves VNI alone - its tone keys are digits, which begin no syllable
+// - and leaves alone a syllable whose tone was typed before its last letter.
+void MoveToneKeysToRecordedPairs(Composition& result,
+                                 const SyllableProcessor& process,
+                                 const PairRecorded& recorded) {
+    bool moved = false;
+    for (size_t i = 0; i + 1 < result.raw_segments.size(); ++i) {
+        std::wstring& first_raw = result.raw_segments[i];
+        std::wstring& first_text = result.segment_texts[i];
+        std::wstring& second_raw = result.raw_segments[i + 1];
+        std::wstring& second_text = result.segment_texts[i + 1];
+        if (first_raw.length() < 2 || second_raw.empty() ||
+            ToneOf(first_text) == ToneMark::None) {
+            continue;
+        }
+        const wchar_t key = first_raw.back();
+        if (rules::ToLower(second_raw.front()) == rules::ToLower(key)) {
+            continue;
+        }
+        {
+            const std::wstring key_alone(1, key);
+            if (!ReadsAsVietnamese(key_alone)) {
+                continue;
+            }
+        }
+
+        std::wstring untoned_raw(first_raw, 0, first_raw.length() - 1);
+        std::wstring untoned_text = process(untoned_raw);
+        std::wstring bare = rules::ApplyTone(first_text, ToneMark::None);
+        const bool only_the_tone =
+            untoned_text == bare && ReadsAsVietnamese(untoned_text);
+        SecureEraseText(bare);
+        std::wstring onset_raw;
+        std::wstring onset_text;
+        if (only_the_tone) {
+            onset_raw.reserve(second_raw.length() + 1);
+            onset_raw.push_back(key);
+            onset_raw += second_raw;
+            onset_text = process(onset_raw);
+            if (ReadsAsVietnamese(onset_text) &&
+                recorded(untoned_text, onset_text) &&
+                !recorded(first_text, second_text)) {
+                first_raw.swap(untoned_raw);
+                first_text.swap(untoned_text);
+                second_raw.swap(onset_raw);
+                second_text.swap(onset_text);
+                moved = true;
+            }
+        }
+        // Whichever way it went, these now hold the reading not taken.
+        SecureEraseText(untoned_raw);
+        SecureEraseText(untoned_text);
+        SecureEraseText(onset_raw);
+        SecureEraseText(onset_text);
+    }
+    if (moved) {
+        // The same letters split differently, so the text keeps its length
+        // and fits where it was.
+        SecureEraseText(result.text);
+        for (const std::wstring& text : result.segment_texts) {
+            result.text += text;
+        }
+    }
+}
+
 }  // namespace
 
-Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
+Composition Compose(std::wstring_view raw, const SyllableProcessor& process,
+                    const PairRecorded& recorded) {
     Composition result;
     if (raw.empty() || !process) {
         return result;
@@ -205,6 +289,9 @@ Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
     SecureEraseText(current_raw);
     SecureEraseText(current_text);
     SecureEraseText(trial_raw);
+    if (recorded) {
+        MoveToneKeysToRecordedPairs(result, process, recorded);
+    }
     return result;
 }
 

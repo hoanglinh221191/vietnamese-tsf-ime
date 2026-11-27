@@ -150,6 +150,15 @@ int DictionaryIndexOf(std::wstring_view word) noexcept;
 
 // Whether these two dictionary positions are a pair the corpus recorded.
 bool HasVietnameseBigram(int first_index, int second_index) noexcept;
+// Whether the corpus recorded `first` followed by a syllable that `second`
+// can still become as more keys arrive: `second` itself, or it with letters
+// still to come, a shape still to go on a letter typed plain - the o of "so"
+// can still be the ô of số - or its tone still to be typed. A shape or a tone
+// already on `second` has to be the syllable's. Either half may be in any
+// case. Free typing asks this while the second syllable is still being typed,
+// so that the reading it picks holds as the syllable grows.
+bool HasVietnameseBigramGrowingInto(std::wstring_view first,
+                                    std::wstring_view second);
 // The DICTIONARY positions of every syllable recorded as preceding `second`;
 // empty when none is. Both callers - Experimental segmentation and commit-time
 // Fuzzy Input - ask this way: they have a candidate second half and want to

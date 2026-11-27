@@ -14363,6 +14363,7 @@ void test_free_typing_split_and_caches() {
         L"teslas", L"keeepss", L"hocsss", L"NguyeenxVawnAnn", L"ttooiss",
         L"xooongf", L"dooodled", L"taojrass", L"ban511", L"hocjsinhss",
         L"thequickbrownfoxjumpsoverthelazydogandkeepsrunning",
+        L"phaansoosdanhsachs", L"phaanssoosdduwara",
     };
     for (const Setup& setup : setups) {
         for (const wchar_t* script : scripts) {
@@ -14400,6 +14401,125 @@ void test_free_typing_split_and_caches() {
             assert_eq(live.GetDisplayString(), other.GetDisplayString(),
                       "method switched mid-word, as fresh: " + describe(setup, keys));
         }
+    }
+}
+
+void test_free_typing_tone_key_or_onset() {
+    std::cout << "\nRunning test_free_typing_tone_key_or_onset..." << std::endl;
+
+    const auto make = [](InputMethod method, CorrectionLevel level, bool free_typing) {
+        Engine engine(method);
+        engine.SetCorrectionLevel(level);
+        engine.SetEnglishProtectionLevel(EnglishProtectionLevel::Balanced);
+        engine.SetSmartContextProtection(true);
+        engine.SetFreeTyping(free_typing);
+        return engine;
+    };
+    for (const CorrectionLevel level :
+         {CorrectionLevel::Normal, CorrectionLevel::Advanced}) {
+        const auto t = [&](std::wstring_view keys) {
+            Engine engine = make(InputMethod::Telex, level, true);
+            for (const wchar_t key : keys) {
+                engine.ProcessKey(key);
+                (void)engine.GetDisplayString();
+            }
+            return engine.GetDisplayString();
+        };
+        // The tone key is the next syllable's first letter where the language
+        // has that pair and not the one with the tone.
+        assert_eq(t(L"phaansoos"), L"phânsố", "free: phaansoos is phânsố, not phấnố");
+        assert_eq(t(L"daansoos"), L"dânsố", "free: daansoos is dânsố");
+        assert_eq(t(L"danhsachs"), L"danhsách", "free: danhsachs is danhsách");
+        assert_eq(t(L"lieenxoo"), L"liênxô", "free: lieenxoo is liênxô");
+        assert_eq(t(L"quaansuwj"), L"quânsự", "free: quaansuwj is quânsự");
+        assert_eq(t(L"dduwara"), L"đưara", "free: dduwara is đưara");
+        assert_eq(t(L"trongsoos"), L"trongsố", "free: trongsoos is trongsố");
+        // And is taken while the second syllable is still being typed.
+        assert_eq(t(L"phaanso"), L"phânso", "free: phaanso is already phânso");
+        assert_eq(t(L"phaansoo"), L"phânsô", "free: phaansoo is phânsô");
+        // The tone stays where the language has the pair with it.
+        assert_eq(t(L"tuaansanh"), L"tuấnanh", "free: tuaansanh stays tuấnanh");
+        assert_eq(t(L"camrown"), L"cảmơn", "free: camrown stays cảmơn");
+        assert_eq(t(L"baatsan"), L"bấtan", "free: baatsan stays bấtan");
+        assert_eq(t(L"phaans"), L"phấn", "free: a tone key with nothing after it is a tone");
+        // A tone key typed twice keeps the tone and begins the next syllable.
+        assert_eq(t(L"phaanssoos"), L"phấnsố", "free: phaanssoos keeps phấn");
+        assert_eq(t(L"mowrroongj"), L"mởrộng", "free: mowrroongj is mởrộng");
+        assert_eq(t(L"xayrra"), L"xảyra", "free: xayrra is xảyra");
+        // VNI's tone keys are digits, which begin no syllable.
+        Engine vni = make(InputMethod::VNI, level, true);
+        type_string(vni, L"pha6n1o61");
+        assert_eq(vni.GetDisplayString(), L"phấnố", "free: VNI keeps the tone it was given");
+
+        // A Backspace comes back to the reading it left.
+        Engine back = make(InputMethod::Telex, level, true);
+        type_string(back, L"phaansoos");
+        back.Backspace();
+        assert_eq(back.GetDisplayString(), L"phânsô", "free: Backspace on phânsố is phânsô");
+        back.Backspace();
+        assert_eq(back.GetDisplayString(), L"phânso", "free: and then phânso");
+    }
+    // Outside free typing nothing is split, so nothing moves.
+    {
+        Engine engine = make(InputMethod::Telex, CorrectionLevel::Normal, false);
+        type_string(engine, L"lieenxoo");
+        assert_eq(engine.GetDisplayString(), L"liễnô", "lieenxoo outside free typing is as before");
+    }
+
+    // The pair lookup: what the second syllable can still grow into.
+    assert_true(speller::HasVietnameseBigramGrowingInto(L"phân", L"số"),
+                "pair: phân số is recorded");
+    assert_true(speller::HasVietnameseBigramGrowingInto(L"phân", L"so"),
+                "pair: so can still become số");
+    assert_true(speller::HasVietnameseBigramGrowingInto(L"phân", L"s"),
+                "pair: and so can s");
+    assert_true(speller::HasVietnameseBigramGrowingInto(L"Phân", L"Số"),
+                "pair: either half in any case");
+    assert_true(speller::HasVietnameseBigramGrowingInto(L"tuấn", L"a"),
+                "pair: a can still become anh");
+    assert_true(!speller::HasVietnameseBigramGrowingInto(L"phấn", L"ố"),
+                "pair: phấn ố is not recorded");
+    assert_true(!speller::HasVietnameseBigramGrowingInto(L"phân", L"sá"),
+                "pair: a tone typed is the syllable's");
+    assert_true(!speller::HasVietnameseBigramGrowingInto(L"phân", L"sốx"),
+                "pair: a letter typed is the syllable's");
+    assert_true(!speller::HasVietnameseBigramGrowingInto(L"phân", L""),
+                "pair: nothing typed grows into nothing");
+    assert_true(!speller::HasVietnameseBigramGrowingInto(L"qwz", L"a"),
+                "pair: a first half that is no syllable has no pairs");
+
+    // Compose moves the key only when told the pair; without a table the split
+    // is as before.
+    {
+        const free_typing::SyllableProcessor plain = [](const std::wstring& keys) {
+            // s after a vowel is an acute on it, as in Telex; nothing else.
+            std::wstring text;
+            for (const wchar_t key : keys) {
+                if (key == L's' && !text.empty() && text.back() == L'a') {
+                    text.back() = L'á';
+                } else {
+                    text.push_back(key);
+                }
+            }
+            return text;
+        };
+        const free_typing::Composition alone = free_typing::Compose(L"tasan", plain);
+        const free_typing::Composition told = free_typing::Compose(
+            L"tasan", plain, [](const std::wstring& first, const std::wstring& second) {
+                return first == L"ta" && second.rfind(L"s", 0) == 0;
+            });
+        const free_typing::Composition refused = free_typing::Compose(
+            L"tasan", plain,
+            [](const std::wstring&, const std::wstring&) { return true; });
+        assert_true(alone.raw_segments.size() == 2 && alone.raw_segments[0] == L"tas",
+                    "compose: without a table the tone key stays");
+        assert_eq(alone.text, L"táan", "compose: and the text is the split's");
+        assert_true(told.raw_segments.size() == 2 && told.raw_segments[0] == L"ta" &&
+                        told.raw_segments[1] == L"san",
+                    "compose: a recorded pair takes the key");
+        assert_eq(told.text, L"tasan", "compose: and the text follows it");
+        assert_true(refused.raw_segments[0] == L"tas",
+                    "compose: not when the split's own pair is recorded too");
     }
 }
 
@@ -14508,6 +14628,7 @@ int main() {
     test_given_back_vowels();
     test_review_quick_fixes();
     test_free_typing_split_and_caches();
+    test_free_typing_tone_key_or_onset();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 

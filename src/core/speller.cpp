@@ -2600,6 +2600,80 @@ bool HasVietnameseBigram(int first_index, int second_index) noexcept {
                               static_cast<uint16_t>(second_index));
 }
 
+namespace {
+
+// A letter as typing builds it: the plain letter, the letter with its shape
+// (â, ơ, đ), and its tone.
+struct TypedLetter {
+    wchar_t plain;
+    wchar_t shaped;
+    ToneMark tone;
+};
+
+TypedLetter ReadTypedLetter(wchar_t ch) {
+    rules::VowelData vowel{};
+    if (rules::GetVowelData(ch, vowel)) {
+        return {rules::ToLower(vowel.base), rules::ToLower(vowel.raw), vowel.tone};
+    }
+    const wchar_t lower = rules::ToLower(ch);
+    return {lower == L'đ' ? L'd' : lower, lower, ToneMark::None};
+}
+
+// Whether more keys can turn `typed` into `syllable`. Letters only arrive at
+// the end, a shape only goes on a letter still plain, and the tone, once
+// typed, is the syllable's. Where in the syllable the tone sits is not
+// compared: it moves as letters arrive.
+bool CanGrowInto(std::wstring_view typed, std::wstring_view syllable) {
+    if (typed.length() > syllable.length()) {
+        return false;
+    }
+    ToneMark typed_tone = ToneMark::None;
+    ToneMark syllable_tone = ToneMark::None;
+    for (size_t i = 0; i < syllable.length(); ++i) {
+        const TypedLetter want = ReadTypedLetter(syllable[i]);
+        if (want.tone != ToneMark::None) {
+            syllable_tone = want.tone;
+        }
+        if (i >= typed.length()) {
+            continue;
+        }
+        const TypedLetter have = ReadTypedLetter(typed[i]);
+        if (have.tone != ToneMark::None) {
+            typed_tone = have.tone;
+        }
+        const bool still_plain = have.shaped == have.plain;
+        if (have.shaped != want.shaped &&
+            !(still_plain && have.plain == want.plain)) {
+            return false;
+        }
+    }
+    return typed_tone == ToneMark::None || typed_tone == syllable_tone;
+}
+
+}  // namespace
+
+bool HasVietnameseBigramGrowingInto(std::wstring_view first,
+                                    std::wstring_view second) {
+    if (first.empty() || second.empty()) {
+        return false;
+    }
+    std::wstring key = ToLowerCopy(first);
+    const int first_index = DictionaryIndexOf(key);
+    SecureEraseText(key);
+    if (first_index < 0 ||
+        static_cast<size_t>(first_index) >= data::kBigramDictionarySize) {
+        return false;
+    }
+    const size_t from = data::kBigramFirstStarts[first_index];
+    const size_t to = data::kBigramFirstStarts[first_index + 1];
+    for (size_t slot = from; slot < to; ++slot) {
+        if (CanGrowInto(second, DictionarySyllable(data::kBigramSeconds[slot]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool HasCuratedVietnameseBigram(std::wstring_view phrase) noexcept {
     const size_t separator = phrase.find(L' ');
     if (separator == std::wstring_view::npos || separator == 0 ||

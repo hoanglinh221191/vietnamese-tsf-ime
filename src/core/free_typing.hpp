@@ -41,6 +41,12 @@ namespace vn_ime::core::free_typing {
 // the engine had to copy every trial's keys, and then erase the copy.
 using SyllableProcessor = std::function<std::wstring(const std::wstring& raw)>;
 
+// Whether the language has `first` followed by a syllable that `second` can
+// still grow into as it is typed - speller::HasVietnameseBigramGrowingInto,
+// in the engine. Supplied by the caller, as the processor is.
+using PairRecorded =
+    std::function<bool(const std::wstring& first, const std::wstring& second)>;
+
 struct Composition {
     // The whole run, syllable by syllable, joined back together.
     std::wstring text;
@@ -67,7 +73,12 @@ inline constexpr size_t kMaxSyllableKeys = 16;
 // be - the syllable so far is closed if it is finished, and the key starts the
 // next one. A key that fits nowhere is kept rather than dropped: the text the
 // typist sees must always contain everything they typed.
-Composition Compose(std::wstring_view raw, const SyllableProcessor& process);
+//
+// Given `recorded`, a Telex tone key that ends one syllable is moved to the
+// start of the next when that is the pair the language uses and the split is
+// not: "phaansoos" is phân số rather than phấn ố. See Compose itself.
+Composition Compose(std::wstring_view raw, const SyllableProcessor& process,
+                    const PairRecorded& recorded = {});
 
 // Zeroes `text` and empties it, so that the keys or text it held are not left
 // in memory that is freed. Both files of this module erase their copies with it.
