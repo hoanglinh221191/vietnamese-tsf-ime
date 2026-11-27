@@ -150,14 +150,19 @@ public:
     bool GetAutoCorrect() const { return correction_level_ != CorrectionLevel::Off; }
 
     // Sets the correction level used by the speller.
-    void SetCorrectionLevel(CorrectionLevel level) noexcept;
+    void SetCorrectionLevel(CorrectionLevel level);
 
     // Free typing: for text that is not prose - file names built from customer
     // names, where syllables run together with no space to separate them. It
     // gives up Telex's late modifier placement so that a following syllable's
     // letter cannot rewrite an earlier one, and stops the display falling back
     // to raw keys just because the result is not a valid Vietnamese syllable.
-    void SetFreeTyping(bool enable) noexcept { free_typing_ = enable; }
+    void SetFreeTyping(bool enable) {
+        if (free_typing_ != enable) {
+            free_typing_ = enable;
+            ReprocessAfterSettingChange();
+        }
+    }
     bool GetFreeTyping() const noexcept { return free_typing_; }
 
     // Where the mark goes on oa, oe and uy with nothing after them: hoà,
@@ -181,7 +186,12 @@ public:
     // word is its two-letter onset - tt is th, nn ng, cc ch, kk kh, pp ph,
     // gg gi, qq qu. A process default as well, for the same reason as the
     // tone style: the throwaway engines have to agree with the real one.
-    void SetQuickTelex(bool enable) noexcept { quick_telex_ = enable; }
+    void SetQuickTelex(bool enable) {
+        if (quick_telex_ != enable) {
+            quick_telex_ = enable;
+            ReprocessAfterSettingChange();
+        }
+    }
     bool GetQuickTelex() const noexcept { return quick_telex_; }
     static void SetDefaultQuickTelex(bool enable) noexcept;
     static bool DefaultQuickTelex() noexcept;
@@ -334,6 +344,9 @@ private:
     // Backspace after a key the corrector read as a mark: the key comes off
     // and the word is back as it was before it. See the definition.
     bool TakeBackKeyReadAsMark();
+    // Reads the word in flight again after a setting that changes how keys
+    // read; see the definition.
+    void ReprocessAfterSettingChange();
 };
 
 std::optional<std::wstring> BuildReconversionCandidate(

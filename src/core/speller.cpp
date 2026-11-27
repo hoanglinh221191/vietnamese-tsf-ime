@@ -2035,8 +2035,11 @@ std::optional<CorrectionResult> TryBouncedKeyCorrection(
     const size_t pairs_end = trailing_double_counts || raw_lower.empty()
         ? raw_lower.length()
         : raw_lower.length() - 1;
+    // Bounded like the other rules that replay the keys: each double found
+    // replays the whole token once more.
     if (level < CorrectionLevel::Normal ||
         raw_lower.length() < kMinCorrectableTokenKeys ||
+        raw_lower.length() > kMaxAdjacentKeySweepKeys ||
         !HasBouncedKey(raw_lower.substr(0, pairs_end), method) ||
         ReadsAsVietnameseInProgress(lower_word)) {
         return std::nullopt;
@@ -2672,7 +2675,11 @@ CorrectionResult CorrectWordEx(
     // running names together reaches eleven ("nguyenvanan"). Sixteen is the
     // bound the adjacent-key sweep, the transposition rule and the
     // modifier-before-vowel rule already use.
-    if (raw_keys.length() > kMaxAdjacentKeySweepKeys &&
+    //
+    // Either one past it is enough. Asked of both, a mark key held down or
+    // pressed over and over - a hundred keys for a word of one letter - went
+    // on to the rules below, which replay every key of it.
+    if (raw_keys.length() > kMaxAdjacentKeySweepKeys ||
         word.length() > kMaxAdjacentKeySweepKeys) {
         return result;
     }

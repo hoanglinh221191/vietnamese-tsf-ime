@@ -14143,6 +14143,102 @@ void test_given_back_vowels() {
     }
 }
 
+// Review of 27/11, the quick ones: L2b, L5, L6, L7, the length gate, and
+// raw keys that outgrow their buffer.
+void test_review_quick_fixes() {
+    std::cout << "\nRunning test_review_quick_fixes..." << std::endl;
+    const auto commit = [](Engine& engine, EnglishProtectionLevel protection,
+                           bool smart_context) {
+        const std::wstring raw = engine.GetRawString();
+        const std::wstring shown = engine.GetDisplayString();
+        const std::wstring pre = engine.GetPreCorrectionDisplayString();
+        return DecideCommitTransform({raw, shown, InputMethod::Telex,
+            engine.GetCorrectionLevel(), L' ', false, false, false, false, 0, L"", false,
+            pre, true, engine.KeepsTypedSpelling(), protection, smart_context}).text;
+    };
+
+    // L2b: the commit takes the user's English protection. Off, a doubled
+    // key is repaired at the Space as it is while typing; Balanced, the
+    // English word stays.
+    for (const wchar_t* word : {L"vii", L"inn"}) {
+        Engine off(InputMethod::Telex);
+        off.SetEnglishProtectionLevel(EnglishProtectionLevel::Off);
+        type_string(off, word);
+        const std::wstring expected(word, std::wcslen(word) - 1);
+        assert_eq(commit(off, EnglishProtectionLevel::Off, true), expected,
+                  "Protection Off: " + to_utf8(word) + " is repaired at commit");
+        Engine balanced(InputMethod::Telex);
+        type_string(balanced, word);
+        assert_eq(commit(balanced, EnglishProtectionLevel::Balanced, true), std::wstring(word),
+                  "Protection Balanced: " + to_utf8(word) + " stays");
+    }
+    assert_true(IsNarrowSegmentationProtectedToken(L"toan@", true, EnglishProtectionLevel::Balanced) &&
+                    !IsNarrowSegmentationProtectedToken(L"toan@", false, EnglishProtectionLevel::Balanced),
+                "Smart context off: an address-like token is no longer held back");
+    assert_true(!IsNarrowSegmentationProtectedToken(L"inn", true, EnglishProtectionLevel::Off),
+                "Protection Off: an English word is no longer held back");
+
+    // L5: a word the display gives back as its keys is its keys before
+    // correction too.
+    for (const wchar_t* word : {L"render", L"ladder"}) {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, word);
+        assert_eq(engine.GetPreCorrectionDisplayString(), std::wstring(word),
+                  "Before correction, as shown: " + to_utf8(word));
+    }
+    {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, L"vieetj");
+        assert_eq(engine.GetPreCorrectionDisplayString(), std::wstring(L"việt"),
+                  "A Vietnamese word is still the word before correction");
+    }
+
+    // L6: a setting changed with a word in flight reads the word again.
+    {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, L"thanhtam");
+        engine.SetFreeTyping(true);
+        Engine fresh(InputMethod::Telex);
+        fresh.SetFreeTyping(true);
+        type_string(fresh, L"thanhtam");
+        assert_eq(engine.GetDisplayString(), fresh.GetDisplayString(),
+                  "Free typing turned on mid-word reads the word as free typing does");
+        engine.SetFreeTyping(false);
+        Engine plain(InputMethod::Telex);
+        type_string(plain, L"thanhtam");
+        assert_eq(engine.GetDisplayString(), plain.GetDisplayString(),
+                  "and turned off again, as plain typing does");
+    }
+
+    // L7: only the ASCII alphabet and đ are a word's letters, besides its vowels.
+    for (wchar_t foreign : {L'ü', L'ñ', L'ж', L'中'}) {
+        assert_true(!rules::IsConsonant(foreign) && !rules::IsWordChar(foreign),
+                    "Not a letter of a word typed here: " + to_utf8(std::wstring(1, foreign)));
+    }
+    for (wchar_t own : {L'b', L'Z', L'đ', L'Đ', L'é', L'ư'}) {
+        assert_true(rules::IsWordChar(own),
+                    "A letter of a word typed here: " + to_utf8(std::wstring(1, own)));
+    }
+
+    // The gate: a long run of keys over a short word is not corrected.
+    {
+        std::wstring raw = L"a";
+        while (raw.size() < 60) raw += L"sf";
+        const auto res = speller::CorrectWordEx(L"á", raw, CorrectionLevel::Experimental, InputMethod::Telex);
+        assert_true(!res.changed, "Sixty keys for one letter are not a word to repair");
+    }
+
+    // Raw keys past their reserve keep growing, and show as typed.
+    {
+        Engine engine(InputMethod::Telex);
+        std::wstring keys;
+        for (int i = 0; i < 300; ++i) keys.push_back(L"bcdfghklmnpqrtv"[i % 15]);
+        type_string(engine, keys);
+        assert_eq(engine.GetRawString(), keys, "300 keys are all kept");
+        assert_eq(engine.GetDisplayString(), keys, "and shown as typed");
+    }
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -14246,6 +14342,7 @@ int main() {
     test_append_only_reconversion();
     test_closed_rhymes_oo_and_khoe();
     test_given_back_vowels();
+    test_review_quick_fixes();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 

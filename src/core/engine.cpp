@@ -1659,14 +1659,19 @@ Engine::Engine(InputMethod method)
 }
 
 void Engine::SetAutoCorrect(bool enable) {
+    const CorrectionLevel before = correction_level_;
     if (!enable) {
         correction_level_ = CorrectionLevel::Off;
     } else if (correction_level_ == CorrectionLevel::Off) {
         correction_level_ = CorrectionLevel::Normal;
     }
+    if (correction_level_ != before) {
+        ReprocessAfterSettingChange();
+    }
 }
 
-void Engine::SetCorrectionLevel(CorrectionLevel level) noexcept {
+void Engine::SetCorrectionLevel(CorrectionLevel level) {
+    const CorrectionLevel before = correction_level_;
     switch (level) {
         case CorrectionLevel::Off:
         case CorrectionLevel::Normal:
@@ -1683,6 +1688,33 @@ void Engine::SetCorrectionLevel(CorrectionLevel level) noexcept {
         // keystroke that reaches it.
         speller::WarmUpEditDistanceIndex();
     }
+    if (correction_level_ != before) {
+        ReprocessAfterSettingChange();
+    }
+}
+
+// The word in flight read again under a setting that changes how keys read:
+// the input method, free typing, Quick Telex, the correction level. Only the
+// input method did this. The others kept what the old setting had made of
+// the keys - "thanhtam" with free typing turned on mid-word showed thânhtm -
+// until the next key, and the settings window reloads them whenever a user
+// saves, word or no word.
+void Engine::ReprocessAfterSettingChange() {
+    if (raw_keys_.empty()) {
+        return;
+    }
+    if (raw_keys_.length() > kMaxRawKeysPerComposition) {
+        raw_overflow_bypass_ = true;
+        SecureErase(processed_word_);
+        has_escaped_ = false;
+        return;
+    }
+    raw_overflow_bypass_ = false;
+    auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_,
+                          quick_telex_);
+    SecureErase(processed_word_);
+    processed_word_ = std::move(res.word);
+    has_escaped_ = res.has_escaped;
 }
 
 void Engine::SetEnglishProtectionLevel(EnglishProtectionLevel level) noexcept {
@@ -1791,6 +1823,16 @@ bool Engine::ProcessKey(wchar_t ch) {
         raw_keys_[1] = WithCaseOf(second, first);
         // Repaired once; a later key must not swap the pair back.
         onset_pair_interval_ms_ = kUnknownKeyInterval;
+    }
+    // Past its reserve - a key held down, a long paste with no space - the
+    // string moves to a bigger buffer and frees the old one with the keys
+    // still in it. It is moved here instead, the old buffer zeroed first.
+    if (raw_keys_.size() == raw_keys_.capacity()) {
+        std::wstring grown;
+        grown.reserve(raw_keys_.capacity() * 2 + 1);
+        grown.assign(raw_keys_);
+        SecureErase(raw_keys_);
+        raw_keys_.swap(grown);
     }
     raw_keys_.push_back(ch);
     onset_pair_interval_ms_ = raw_keys_.length() == 2
@@ -2878,6 +2920,17 @@ std::wstring Engine::GetPreCorrectionDisplayString() const {
         }
         SecureErase(shown);
     }
+    // A word the display gives back as its keys, because it is no Vietnamese
+    // there is, is its keys before correction too. "render" was shown as
+    // render and read here as rểnd, and ladder as lảđe, which is what Fuzzy
+    // Input was handed at the Space. Anything the display shows otherwise - a
+    // word, a prefix, a correction - leaves this the processed word.
+    if (!has_escaped_ && processed_word_ != raw_keys_) {
+        const EngineDisplayResult shown = ComputeDisplayResult();
+        if (shown.text == raw_keys_) {
+            return raw_keys_;
+        }
+    }
     return new_style_tone_placement_
         ? processed_word_
         : rules::ToOldStyleTonePlacement(processed_word_);
@@ -2890,17 +2943,7 @@ std::wstring Engine::GetRawString() const {
 void Engine::SetInputMethod(InputMethod method) {
     if (method_ != method) {
         method_ = method;
-        if (raw_keys_.length() > kMaxRawKeysPerComposition) {
-            raw_overflow_bypass_ = true;
-            SecureErase(processed_word_);
-            has_escaped_ = false;
-            return;
-        }
-
-        raw_overflow_bypass_ = false;
-        auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_, quick_telex_);
-        processed_word_ = res.word;
-        has_escaped_ = res.has_escaped;
+        ReprocessAfterSettingChange();
     }
 }
 

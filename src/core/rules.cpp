@@ -388,8 +388,14 @@ bool IsVowel(wchar_t c) {
     return GetVowelData(c, vd);
 }
 
+// The letters a word typed here is made of: the ASCII alphabet and đ. It
+// asked the C runtime's iswalpha, which on Windows answers yes for ü, ñ, ж
+// and 中, so IsWordChar took them into the word beside them - a reconversion
+// span or a Fuzzy Input token reached across into foreign text.
 bool IsConsonant(wchar_t c) {
-    if (!std::iswalpha(static_cast<wint_t>(c))) return false;
+    const bool ascii_letter =
+        (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+    if (!ascii_letter && c != L'đ' && c != L'Đ') return false;
     return !IsVowel(c);
 }
 

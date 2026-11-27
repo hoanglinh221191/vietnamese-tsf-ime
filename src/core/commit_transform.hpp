@@ -39,6 +39,13 @@ struct CommitTransformRequest {
     // spelling on screen is the user's own and not a slip, and the repair
     // below must not undo it - VNI "vie66t" showed vie6t and landed as việt.
     bool keeps_typed_spelling = false;
+    // The user's English protection and smart context settings, as the
+    // engine has them. They were assumed here - Balanced, and smart context
+    // on - so with protection turned Off a commit still kept inn, vii and amps
+    // that the same words typed were corrected from.
+    EnglishProtectionLevel english_protection_level =
+        EnglishProtectionLevel::Balanced;
+    bool smart_context_protection = true;
 };
 
 enum class CommitRewriteScope : uint8_t {
@@ -208,12 +215,20 @@ ComputeDirectCommitRewriteSpan(
     };
 }
 
+// A token the commit leaves as it is: a path, an address, a camelCase name
+// (while smart context is on), or a common English word (while English
+// protection is).
 inline bool IsNarrowSegmentationProtectedToken(
-    std::wstring_view raw_token) {
-    if (ClassifySmartContextToken(raw_token) != SmartContextKind::None) {
+    std::wstring_view raw_token,
+    bool smart_context_protection = true,
+    EnglishProtectionLevel english_protection_level =
+        EnglishProtectionLevel::Balanced) {
+    if (smart_context_protection &&
+        ClassifySmartContextToken(raw_token) != SmartContextKind::None) {
         return true;
     }
-    return speller::IsCommonEnglishWord(raw_token);
+    return english_protection_level != EnglishProtectionLevel::Off &&
+           speller::IsCommonEnglishWord(raw_token);
 }
 
 inline CommitTransformDecision DecideCommitTransformInNewStyle(
@@ -259,7 +274,9 @@ inline CommitTransformDecision DecideCommitTransformInNewStyle(
     }
     const bool protected_token = request.raw_token.empty() ||
         request.display_token.empty() ||
-        IsNarrowSegmentationProtectedToken(request.raw_token);
+        IsNarrowSegmentationProtectedToken(
+            request.raw_token, request.smart_context_protection,
+            request.english_protection_level);
     // Fuzzy Input evaluates the VNI/Telex-normalized surface before the
     // spelling engine. The host source remains display_token because that is
     // the exact text that must be verified before any replacement.
@@ -350,7 +367,7 @@ inline CommitTransformDecision DecideCommitTransformInNewStyle(
         const speller::CorrectionResult repaired = speller::CorrectCommittedWord(
             request.display_token, request.raw_token,
             request.correction_level, request.method,
-            EnglishProtectionLevel::Balanced, request.previous_token);
+            request.english_protection_level, request.previous_token);
         // And the horn that uo plus w put on the wrong vowel: "huow" is hươ
         // while it could still become hương, and huơ once it is finished.
         // And a key struck twice as the last key of the word: left on screen
