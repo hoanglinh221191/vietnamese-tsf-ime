@@ -1163,14 +1163,23 @@ void AppendToneKey(std::wstring& raw, ToneMark tone, InputMethod method);
 std::wstring KeysWithMarksInPlace(std::wstring_view syllable, InputMethod method) {
     const bool vni = method == InputMethod::VNI;
     std::wstring keys;
-    keys.reserve(syllable.length() * 2 + 1);
+    keys.reserve(syllable.length() * 2 + 2);
     wchar_t tone_key = 0;
     bool tone_upper = false;
+    bool previous_was_plain_o = false;
     for (const wchar_t ch : syllable) {
         rules::VowelData vowel{};
         if (rules::GetVowelData(ch, vowel)) {
             const bool upper = vowel.is_upper;
             keys.push_back(upper ? rules::ToUpper(vowel.base) : vowel.base);
+            // The oo of xoong takes a third o in Telex: oo alone is ô.
+            const bool plain_o = rules::ToLower(vowel.raw) == L'o';
+            if (!vni && plain_o && previous_was_plain_o) {
+                keys.push_back(keys.back());
+                previous_was_plain_o = false;
+            } else {
+                previous_was_plain_o = plain_o;
+            }
             wchar_t shape = 0;
             switch (rules::ToLower(vowel.raw)) {
                 case L'â': shape = vni ? L'6' : L'a'; break;
@@ -1193,10 +1202,12 @@ std::wstring KeysWithMarksInPlace(std::wstring_view syllable, InputMethod method
                 }
             }
         } else if (ch == L'đ' || ch == L'Đ') {
+            previous_was_plain_o = false;
             const wchar_t d = ch == L'Đ' ? L'D' : L'd';
             keys.push_back(d);
             keys.push_back(vni ? L'9' : d);
         } else {
+            previous_was_plain_o = false;
             keys.push_back(ch);
         }
     }

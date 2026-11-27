@@ -854,6 +854,7 @@ bool HasPlausibleVowelCluster(std::wstring_view word) {
 
 namespace {
 bool VowelGroupRequiresCoda(std::wstring_view raw_vowels);
+bool VowelGroupTakesNoCoda(std::wstring_view raw_vowels);
 int ValidityRank(SyllableValidity validity);
 SyllableValidity ValidateSyllableParts(
     std::wstring_view initial, std::wstring_view raw_vowels,
@@ -1014,6 +1015,27 @@ bool VowelGroupRequiresCoda(std::wstring_view raw_vowels) {
            raw_vowels == L"uyê";
 }
 
+// Rhymes that are already closed. Those ending on a glide - the i or y of ai,
+// ôi, ươi, the o or u of ao, êu, iêu - and the open ia, ua, ưa: none of them
+// is ever followed by a consonant. Only a few single vowels were refused one,
+// so a final after any of these still read as Vietnamese: "chains" showed
+// chaín, "coins" coín, "swim" sưim, "baron" baỏn. ua is not quan's: there the
+// u belongs to qu, and the reading that splits it off still accepts the n.
+bool VowelGroupTakesNoCoda(std::wstring_view raw_vowels) {
+    static constexpr std::wstring_view kClosed[] = {
+        L"ai", L"ao", L"au", L"ay", L"âu", L"ây", L"eo", L"êu", L"ia",
+        L"iu", L"oi", L"ôi", L"ơi", L"ua", L"ui", L"ưa", L"ưi", L"ưu",
+        L"iêu", L"yêu", L"oai", L"oao", L"oay", L"oeo", L"uai", L"uây",
+        L"uôi", L"ươu", L"ươi", L"uya", L"uyu",
+    };
+    for (const std::wstring_view closed : kClosed) {
+        if (raw_vowels == closed) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int ValidityRank(SyllableValidity validity) {
     switch (validity) {
         case SyllableValidity::Valid: return 2;
@@ -1041,6 +1063,21 @@ SyllableValidity ValidateSyllableParts(
             final_cons != L"p" && final_cons != L"t") {
             return SyllableValidity::Invalid;
         }
+        if (VowelGroupTakesNoCoda(raw_vowels)) {
+            return SyllableValidity::Invalid;
+        }
+    }
+
+    // A stop final - c, ch, p, t - carries only sắc or nặng. With huyền, hỏi
+    // or ngã nothing typed after it makes a syllable (c only grows into ch,
+    // another stop), yet it was answered as a prefix still on its way:
+    // "chart" showed chảt, "hurt" hủt, "arch" ảch, "daft" dàt.
+    const bool stop_final = final_cons == L"c" || final_cons == L"ch" ||
+                            final_cons == L"p" || final_cons == L"t";
+    if (stop_final && (word_tone == ToneMark::Grave ||
+                       word_tone == ToneMark::Hook ||
+                       word_tone == ToneMark::Tilde)) {
+        return SyllableValidity::Invalid;
     }
 
     // Detailed vowel-consonant combination spelling check
@@ -1274,11 +1311,35 @@ std::optional<ReconversionSpan> ResolveReconversionSpan(
     return span;
 }
 
+// The second o of a plain oo, which Telex types as a third o.
+static bool IsTelexOoPair(bool previous_was_plain_o, const VowelData& vowel) {
+    return previous_was_plain_o && ToLower(vowel.raw) == L'o';
+}
+
 std::wstring ReconstructRawKeys(std::wstring_view word, InputMethod method) {
     std::wstring raw;
     std::vector<wchar_t> mods;
     bool has_u_horn = false;
     bool has_o_horn = false;
+    const bool telex =
+        method == InputMethod::Telex || method == InputMethod::SimpleTelex;
+    bool previous_was_plain_o = false;
+    // A d typed late for đ reaches back to the first d, but not across the
+    // third o of an oo: "dooongdf" was doòngd. With an oo in the word đ is
+    // typed where it stands, so Sơn Đoòng's đoòng comes back as itself.
+    bool word_has_oo = false;
+    if (telex) {
+        bool previous_o = false;
+        for (wchar_t c : word) {
+            VowelData vd;
+            const bool plain_o = GetVowelData(c, vd) && ToLower(vd.raw) == L'o';
+            if (plain_o && previous_o) {
+                word_has_oo = true;
+                break;
+            }
+            previous_o = plain_o;
+        }
+    }
 
     for (wchar_t c : word) {
         VowelData vd;
@@ -1286,9 +1347,18 @@ std::wstring ReconstructRawKeys(std::wstring_view word, InputMethod method) {
             wchar_t vowel_char = MakeVowel(vd.raw, ToneMark::None, vd.is_upper);
             wchar_t base_char = vd.base;
             if (vd.is_upper) base_char = ToUpper(base_char);
-            
+
             raw.push_back(base_char);
-            
+            // In Telex oo is ô, and the oo of xoong, boong and goòng takes a
+            // third o. Rebuilt as two it came back ô: "khoòng" less its g was
+            // khoonf, and the g then made khồng.
+            if (telex && IsTelexOoPair(previous_was_plain_o, vd)) {
+                raw.push_back(base_char);
+                previous_was_plain_o = false;
+            } else {
+                previous_was_plain_o = ToLower(vd.raw) == L'o';
+            }
+
             if (method == InputMethod::Telex || method == InputMethod::SimpleTelex) {
                 if (vowel_char == L'â' || vowel_char == L'Â') {
                     mods.push_back(L'a');
@@ -1319,10 +1389,13 @@ std::wstring ReconstructRawKeys(std::wstring_view word, InputMethod method) {
                 }
             }
         } else {
+            previous_was_plain_o = false;
             wchar_t lch = ToLower(c);
             if (lch == L'đ') {
                 raw.push_back(c == L'đ' ? L'd' : L'D');
-                if (method == InputMethod::Telex || method == InputMethod::SimpleTelex) {
+                if (telex && word_has_oo) {
+                    raw.push_back(c == L'đ' ? L'd' : L'D');
+                } else if (method == InputMethod::Telex || method == InputMethod::SimpleTelex) {
                     mods.push_back(L'd');
                 } else if (method == InputMethod::VNI) {
                     mods.push_back(L'9');
@@ -1472,8 +1545,9 @@ std::wstring ToNewStyleTonePlacement(std::wstring_view text) {
 
 std::wstring ReconstructTelexKeysMarksInPlace(std::wstring_view word) {
     std::wstring keys;
-    keys.reserve(word.length() * 2 + 1);
+    keys.reserve(word.length() * 2 + 2);
     ToneMark tone = ToneMark::None;
+    bool previous_was_plain_o = false;
     for (const wchar_t c : word) {
         VowelData vd;
         if (GetVowelData(c, vd)) {
@@ -1488,11 +1562,20 @@ std::wstring ReconstructTelexKeysMarksInPlace(std::wstring_view word) {
             } else if (shape == L'ă' || shape == L'ơ' || shape == L'ư') {
                 keys.push_back(vd.is_upper ? L'W' : L'w');
             }
+            // The oo of xoong takes a third o; see ReconstructRawKeys.
+            if (IsTelexOoPair(previous_was_plain_o, vd)) {
+                keys.push_back(base);
+                previous_was_plain_o = false;
+            } else {
+                previous_was_plain_o = shape == L'o';
+            }
         } else if (c == L'đ' || c == L'Đ') {
+            previous_was_plain_o = false;
             const wchar_t d = c == L'Đ' ? L'D' : L'd';
             keys.push_back(d);
             keys.push_back(d);
         } else {
+            previous_was_plain_o = false;
             keys.push_back(c);
         }
     }

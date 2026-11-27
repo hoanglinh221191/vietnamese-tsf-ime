@@ -13978,6 +13978,99 @@ void test_append_only_reconversion() {
                 "The last key went to another document");
 }
 
+// Review of 27/11 (L1, L3, L4): a final consonant after a closed rhyme, a stop
+// final under huyền, hỏi or ngã, the third o of xoong, and khoẻ spelled twice.
+void test_closed_rhymes_oo_and_khoe() {
+    std::cout << "\nRunning test_closed_rhymes_oo_and_khoe..." << std::endl;
+
+    // L1: English that used to come out as a rhyme with a consonant it cannot
+    // take, or a stop final under the wrong tone, is left as typed.
+    for (CorrectionLevel level : {CorrectionLevel::Normal, CorrectionLevel::Experimental}) {
+        for (const wchar_t* word : {L"swim", L"twin", L"chains", L"coins", L"baron",
+                                    L"boring", L"motor", L"chart", L"hurt", L"arch",
+                                    L"daft", L"loft"}) {
+            Engine engine(InputMethod::Telex);
+            engine.SetCorrectionLevel(level);
+            type_string(engine, word);
+            assert_eq(engine.GetDisplayString(), std::wstring(word),
+                      "English stays as typed: " + to_utf8(word));
+        }
+    }
+    for (const wchar_t* impossible : {L"chaín", L"sưim", L"baỏn", L"nôĩm", L"chảt",
+                                      L"hủt", L"ảch", L"dàt", L"thìch"}) {
+        assert_true(rules::ValidateVietnameseSyllable(impossible) ==
+                        rules::SyllableValidity::Invalid,
+                    "Not a syllable, not even half typed: " + to_utf8(impossible));
+    }
+    // The u of qu and the i of gi still take the final their vowel does, and
+    // a stop final under sắc or nặng, or still waiting for its tone, is fine.
+    for (const auto& [keys, expected] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"quanh", L"quanh"}, {L"quaans", L"quấn"}, {L"giansg", L"giáng"},
+             {L"gianhf", L"giành"}, {L"khuyeens", L"khuyến"}, {L"chats", L"chát"},
+             {L"hocj", L"học"}, {L"tuana", L"tuân"}, {L"nguoiwf", L"người"},
+             {L"tieengs", L"tiếng"}}) {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, keys);
+        assert_eq(engine.GetDisplayString(), std::wstring(expected),
+                  "Vietnamese still typed: " + to_utf8(keys));
+    }
+    assert_true(rules::ValidateVietnameseSyllable(L"chat") ==
+                    rules::SyllableValidity::ValidPrefix,
+                "chat is chát or chạt on the way");
+    {
+        // The tone of nỗi moved to the i once an m followed; the Backspace that
+        // took the m away then kept it there.
+        Engine engine(InputMethod::Telex);
+        type_string(engine, L"nooixm");
+        engine.BackspaceDisplayChar();
+        assert_eq(engine.GetDisplayString(), std::wstring(L"nỗi"),
+                  "nooixm less its m is nỗi");
+    }
+
+    // L3: in Telex oo is ô, so the oo of xoong is typed - and rebuilt - with
+    // a third o. VNI is not affected.
+    assert_eq(rules::ReconstructRawKeys(L"xoong", InputMethod::Telex), std::wstring(L"xooong"),
+              "xoong is xooong in Telex");
+    assert_eq(rules::ReconstructRawKeys(L"khoòng", InputMethod::Telex), std::wstring(L"khooongf"),
+              "khoòng is khooongf in Telex");
+    assert_eq(rules::ReconstructRawKeys(L"XOONG", InputMethod::SimpleTelex), std::wstring(L"XOOONG"),
+              "and in capitals, and in Simple Telex");
+    assert_eq(rules::ReconstructRawKeys(L"đoòng", InputMethod::Telex), std::wstring(L"ddooongf"),
+              "đ beside an oo is typed where it stands");
+    assert_eq(rules::ReconstructRawKeys(L"đồng", InputMethod::Telex), std::wstring(L"dongdof"),
+              "other words with đ keep their keys");
+    assert_eq(rules::ReconstructRawKeys(L"xoong", InputMethod::VNI), std::wstring(L"xoong"),
+              "VNI needs no third o");
+    assert_eq(rules::ReconstructTelexKeysMarksInPlace(L"khoòng"), std::wstring(L"khooongf"),
+              "marks in place: khoòng");
+    // khoòng less its g, then g again, came back khồng.
+    for (const auto& [keys, last_letter] : std::initializer_list<std::pair<const wchar_t*, wchar_t>>{
+             {L"khooongf", L'g'}, {L"booongj", L'g'}, {L"cooocs", L'c'}}) {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, keys);
+        const std::wstring shown = engine.GetDisplayString();
+        engine.BackspaceDisplayChar();
+        engine.ProcessKey(last_letter);
+        assert_eq(engine.GetDisplayString(), shown,
+                  "Backspace and the last letter again give back " + to_utf8(shown));
+    }
+
+    // L4: the dictionary keeps oe in the new style only. khóe and khỏe sat
+    // beside khoé and khoẻ, and the pairs for sức khỏe went to the old one,
+    // which the engine never produces.
+    assert_true(speller::DictionaryIndexOf(L"khỏe") == speller::DictionaryIndexOf(L"khoẻ") &&
+                    speller::DictionaryIndexOf(L"khóe") == speller::DictionaryIndexOf(L"khoé") &&
+                    speller::DictionaryIndexOf(L"khoẻ") >= 0,
+                "One entry for khoẻ, found by either spelling");
+    for (const auto& [raw, expected] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"suwcskhoer", L"sức khoẻ"}, {L"khoermanhj", L"khoẻ mạnh"}}) {
+        auto candidate = speller::BuildAutoWordSegmentationCandidate(
+            raw, raw, InputMethod::Telex, CorrectionLevel::Experimental);
+        assert_eq(candidate ? candidate->text : std::wstring(L"(none)"), std::wstring(expected),
+                  "Segmentation finds " + to_utf8(expected));
+    }
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -14079,6 +14172,7 @@ int main() {
     test_uia_object_given_back();
     test_vni_digit_without_word();
     test_append_only_reconversion();
+    test_closed_rhymes_oo_and_khoe();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 

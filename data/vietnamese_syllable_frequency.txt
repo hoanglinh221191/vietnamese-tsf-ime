@@ -16,6 +16,12 @@
 # rank, not text.
 #
 # One line per dictionary entry, in dictionary order.
+#
+# khóe and khỏe are gone: the dictionary keeps oa/oe/uy in the new
+# style only, and they were khoé and khoẻ written the old way.
+# Their counts are folded in - khoé 4 and khóe 6 make 6, khoẻ 10
+# and khỏe 12 make 12, floor(log2(2^a + 2^b)) - since Wikipedia
+# writes the old style and that is most of the word's count.
 17 a
 15 ai
 6 alo
@@ -2126,7 +2132,7 @@
 10 khoát
 4 khoáy
 2 khoèo
-4 khoé
+6 khoé
 8 khoét
 2 khoòng
 7 khoăn
@@ -2139,7 +2145,7 @@
 2 khoắng
 2 khoắt
 6 khoằm
-10 khoẻ
+12 khoẻ
 17 khu
 6 khua
 5 khui
@@ -2212,7 +2218,6 @@
 2 khòm
 14 khó
 11 khóc
-6 khóe
 11 khói
 8 khóm
 12 khô
@@ -2299,7 +2304,6 @@
 0 khọm
 5 khọt
 3 khỏ
-12 khỏe
 14 khỏi
 0 khỏn
 3 khỏng
