@@ -14239,6 +14239,170 @@ void test_review_quick_fixes() {
     }
 }
 
+// Free typing: a tone already placed is not re-marked by the first letter of
+// the next syllable; a syllable is read from at most kMaxSyllableKeys keys at
+// a time; and what the engine keeps between keys about the run gives what a
+// fresh engine typing the same keys gives.
+void test_free_typing_split_and_caches() {
+    std::cout << "\nRunning test_free_typing_split_and_caches..." << std::endl;
+
+    const auto free_shown = [](InputMethod method, std::wstring_view keys,
+                               CorrectionLevel level) {
+        Engine engine(method);
+        engine.SetCorrectionLevel(level);
+        engine.SetEnglishProtectionLevel(EnglishProtectionLevel::Balanced);
+        engine.SetSmartContextProtection(true);
+        engine.SetFreeTyping(true);
+        for (const wchar_t key : keys) {
+            engine.ProcessKey(key);
+            (void)engine.GetDisplayString();
+        }
+        return engine.GetDisplayString();
+    };
+    for (const CorrectionLevel level :
+         {CorrectionLevel::Normal, CorrectionLevel::Advanced}) {
+        const auto t = [&](std::wstring_view keys) {
+            return free_shown(InputMethod::Telex, keys, level);
+        };
+        assert_eq(t(L"hocjsinh"), L"họcsinh", "free: hocjsinh is họcsinh, not hócinh");
+        assert_eq(t(L"hocjs"), L"họcs", "free: the s after học is the next letter");
+        assert_eq(t(L"lichjsuwr"), L"lịchsử", "free: lichjsuwr is lịchsử, not líchử");
+        assert_eq(t(L"taojra"), L"tạora", "free: taojra is tạora, not tảoa");
+        assert_eq(t(L"ngoaifra"), L"ngoàira", "free: ngoaifra is ngoàira");
+        assert_eq(t(L"thijxax"), L"thịxã", "free: thijxax is thịxã");
+        assert_eq(t(L"NguyeexnSang"), L"NguyễnSang", "free: NguyeexnSang is NguyễnSang");
+        // The first tone of a syllable still arrives as a tone.
+        assert_eq(t(L"hocs"), L"hóc", "free: hocs is hóc");
+        assert_eq(t(L"hoangf"), L"hoàng", "free: hoangf is hoàng");
+        // A VNI tone key is a digit and opens no syllable: it may still re-mark.
+        assert_eq(free_shown(InputMethod::VNI, L"hoc5sinh", level), L"họcsinh",
+                  "free: VNI hoc5sinh is họcsinh");
+        assert_eq(free_shown(InputMethod::VNI, L"ban51", level), L"bán",
+                  "free: VNI ban51 still re-marks bạn as bán");
+    }
+    // Outside free typing a second tone key replaces the first, as before.
+    {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, L"hocjs");
+        assert_eq(engine.GetDisplayString(), L"hóc", "hocjs outside free typing is hóc");
+    }
+
+    // A run that is no syllable is read whole once, not once per key.
+    {
+        std::wstring raw = L"f";
+        while (raw.size() < 120) raw += L"bcdghklmnpqrtv";
+        raw.resize(120);
+        size_t calls = 0;
+        size_t longest_before_last = 0;
+        size_t last_length = 0;
+        const free_typing::Composition composition =
+            free_typing::Compose(raw, [&](const std::wstring& keys) {
+                ++calls;
+                longest_before_last = (std::max)(longest_before_last, last_length);
+                last_length = keys.length();
+                return keys;
+            });
+        assert_eq(composition.text, raw, "free: a run that is no syllable keeps every key");
+        assert_true(composition.raw_segments.size() == 1, "free: and is one piece");
+        assert_true(calls <= raw.size() + 1, "free: one reading per key at most");
+        assert_true(longest_before_last <= free_typing::kMaxSyllableKeys,
+                    "free: no reading but the last is longer than a syllable");
+        assert_true(last_length == raw.size(), "free: the last reads it whole");
+    }
+    // A syllable that reads as Vietnamese however long it grows is closed.
+    {
+        const std::wstring raw(100, L'b');
+        size_t longest = 0;
+        const free_typing::Composition composition =
+            free_typing::Compose(raw, [&](const std::wstring& keys) {
+                longest = (std::max)(longest, keys.length());
+                return std::wstring(L"a");
+            });
+        size_t total = 0;
+        bool all_short = true;
+        for (const std::wstring& segment : composition.raw_segments) {
+            total += segment.length();
+            all_short = all_short && segment.length() <= free_typing::kMaxSyllableKeys;
+        }
+        assert_true(total == raw.size(), "free: the pieces hold every key");
+        assert_true(all_short, "free: no piece holds more keys than a syllable");
+        assert_true(longest <= free_typing::kMaxSyllableKeys,
+                    "free: nothing longer than a syllable is read");
+    }
+
+    // The run's shape and the escape found for one key are kept for the next:
+    // after every key, and after a setting changes mid-word, the engine gives
+    // what a fresh one typing the same keys gives.
+    struct Setup {
+        InputMethod method;
+        bool free_typing;
+        bool quick_telex;
+        CorrectionLevel level;
+    };
+    const auto make = [](const Setup& s) {
+        Engine engine(s.method);
+        engine.SetCorrectionLevel(s.level);
+        engine.SetFreeTyping(s.free_typing);
+        engine.SetQuickTelex(s.quick_telex);
+        return engine;
+    };
+    const auto describe = [](const Setup& s, std::wstring_view keys) {
+        return std::string(s.method == InputMethod::VNI ? "VNI " : "Telex ") +
+               (s.free_typing ? "free " : "") + (s.quick_telex ? "quick " : "") +
+               to_utf8(std::wstring(keys));
+    };
+    const Setup setups[] = {
+        {InputMethod::Telex, true, false, CorrectionLevel::Advanced},
+        {InputMethod::Telex, true, true, CorrectionLevel::Normal},
+        {InputMethod::Telex, false, false, CorrectionLevel::Normal},
+        {InputMethod::Telex, false, true, CorrectionLevel::Advanced},
+        {InputMethod::VNI, true, false, CorrectionLevel::Advanced},
+        {InputMethod::VNI, false, false, CorrectionLevel::Normal},
+    };
+    const wchar_t* scripts[] = {
+        L"teslas", L"keeepss", L"hocsss", L"NguyeenxVawnAnn", L"ttooiss",
+        L"xooongf", L"dooodled", L"taojrass", L"ban511", L"hocjsinhss",
+        L"thequickbrownfoxjumpsoverthelazydogandkeepsrunning",
+    };
+    for (const Setup& setup : setups) {
+        for (const wchar_t* script : scripts) {
+            const std::wstring keys(script);
+            Engine live = make(setup);
+            bool same = true;
+            for (size_t i = 0; i < keys.size() && same; ++i) {
+                live.ProcessKey(keys[i]);
+                const std::wstring shown = live.GetDisplayString();
+                const std::wstring pre = live.GetPreCorrectionDisplayString();
+                const bool keeps = live.KeepsTypedSpelling();
+                Engine fresh = make(setup);
+                for (size_t k = 0; k <= i; ++k) fresh.ProcessKey(keys[k]);
+                same = fresh.GetDisplayString() == shown &&
+                       fresh.GetPreCorrectionDisplayString() == pre &&
+                       fresh.KeepsTypedSpelling() == keeps;
+            }
+            assert_true(same, "kept between keys, as fresh: " + describe(setup, keys));
+
+            // Settings changed with the word in flight, its caches filled.
+            Setup toggled = setup;
+            toggled.free_typing = !setup.free_typing;
+            live.SetFreeTyping(toggled.free_typing);
+            Engine fresh = make(toggled);
+            type_string(fresh, keys);
+            assert_eq(live.GetDisplayString(), fresh.GetDisplayString(),
+                      "free typing switched mid-word, as fresh: " + describe(setup, keys));
+            assert_true(live.KeepsTypedSpelling() == fresh.KeepsTypedSpelling(),
+                        "and keeps the spelling as fresh: " + describe(setup, keys));
+            toggled.method = setup.method == InputMethod::VNI ? InputMethod::Telex
+                                                               : InputMethod::VNI;
+            live.SetInputMethod(toggled.method);
+            Engine other = make(toggled);
+            type_string(other, keys);
+            assert_eq(live.GetDisplayString(), other.GetDisplayString(),
+                      "method switched mid-word, as fresh: " + describe(setup, keys));
+        }
+    }
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -14343,6 +14507,7 @@ int main() {
     test_closed_rhymes_oo_and_khoe();
     test_given_back_vowels();
     test_review_quick_fixes();
+    test_free_typing_split_and_caches();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 

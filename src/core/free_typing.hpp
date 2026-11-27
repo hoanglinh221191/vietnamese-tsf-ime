@@ -54,6 +54,12 @@ struct Composition {
     std::vector<std::wstring> segment_texts;
 };
 
+// The most keys one syllable is built from. The longest syllables take ten
+// or so ("nghieeengx"); past this the keys are not a syllable being typed,
+// and a syllable that reads as Vietnamese is closed while one that does not
+// takes the rest of the run without being read again key by key.
+inline constexpr size_t kMaxSyllableKeys = 16;
+
 // Splits `raw` into syllables and hands each to `process`.
 //
 // A key joins the syllable being built while what that syllable makes still

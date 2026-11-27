@@ -52,6 +52,29 @@ bool KeepsSettledLetters(const std::wstring& before, const std::wstring& after) 
     return keeps;
 }
 
+ToneMark ToneOf(std::wstring_view text) {
+    for (const wchar_t ch : text) {
+        rules::VowelData vowel{};
+        if (rules::GetVowelData(ch, vowel) && vowel.tone != ToneMark::None) {
+            return vowel.tone;
+        }
+    }
+    return ToneMark::None;
+}
+
+// A tone key on a syllable that already has its tone. Telex lets a second
+// tone key replace the first - "hocjs" is hóc - and on a joined run that
+// reads the same as the next syllable beginning with that letter: "hocjsinh"
+// showed hócinh, the s taken from sinh to re-mark học. A tone typed is a
+// tone settled, so the key starts the next syllable instead, as a key that
+// would rewrite a settled letter does. The first tone still arrives as a
+// tone: "hocs" is hóc, and so is the hóc of "hocsinh", whose keys say
+// nothing about which was meant.
+bool ReplacesSettledTone(const std::wstring& before, const std::wstring& after) {
+    const ToneMark settled = ToneOf(before);
+    return settled != ToneMark::None && ToneOf(after) != settled;
+}
+
 }  // namespace
 
 Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
@@ -74,7 +97,61 @@ Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
     current_raw.reserve(raw.length());
     trial_raw.reserve(raw.length());
 
+    // The syllable so far is finished: it goes into the result, and `key`
+    // opens the next one.
+    const auto close_and_open = [&](wchar_t key) {
+        result.raw_segments.push_back(current_raw);
+        result.segment_texts.push_back(current_text);
+        result.text += current_text;
+        SecureEraseText(current_raw);
+        current_raw.push_back(key);
+        SecureEraseText(current_text);
+        current_text = process(current_raw);
+    };
+
+    // Whether a key could open a syllable depends on the key alone, and the
+    // keys of a run are a handful of letters typed over and over: asked once
+    // per letter, not once per key.
+    signed char could_start[128];
+    for (signed char& answer : could_start) {
+        answer = -1;
+    }
+    const auto could_start_syllable = [&](wchar_t key) {
+        const auto ask = [key] {
+            const std::wstring key_alone(1, key);
+            return ReadsAsVietnamese(key_alone);
+        };
+        if (key >= 128) {
+            return ask();
+        }
+        signed char& answer = could_start[key];
+        if (answer < 0) {
+            answer = ask() ? 1 : 0;
+        }
+        return answer == 1;
+    };
+
+    // Set when the syllable being built has reached kMaxSyllableKeys without
+    // reading as Vietnamese. Nothing more can make it read so - no syllable
+    // is spelled with that many letters - and it would otherwise take in every
+    // key after it, each one making the processor read the whole of it again:
+    // a run of 128 keys spent milliseconds on every key. The keys after it are
+    // kept in it as before, and what it makes is asked once, at the end. One
+    // that does read as Vietnamese at that length - only tone keys pressed
+    // over and over do that - is closed, as a syllable that cannot grow.
+    bool text_stale = false;
+
     for (const wchar_t key : raw) {
+        if (current_raw.length() >= kMaxSyllableKeys) {
+            if (!text_stale && ReadsAsVietnamese(current_text)) {
+                close_and_open(key);
+            } else {
+                current_raw.push_back(key);
+                text_stale = true;
+            }
+            continue;
+        }
+
         SecureEraseText(trial_raw);
         trial_raw += current_raw;
         trial_raw.push_back(key);
@@ -87,13 +164,13 @@ Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
         // the modifier at the end of the syllable rather than beside its vowel,
         // and the rule read that as the next syllable starting - one Backspace
         // over "nang" with its marks came back as raw keys.
-        const std::wstring key_alone(1, key);
-        const bool key_could_start_syllable = ReadsAsVietnamese(key_alone);
+        const bool key_could_start_syllable = could_start_syllable(key);
         // Swapped rather than moved, here and below: a move frees the buffer
         // it replaces with the syllable so far still in it.
         if (ReadsAsVietnamese(trial_text) &&
             (!key_could_start_syllable ||
-             KeepsSettledLetters(current_text, trial_text))) {
+             (KeepsSettledLetters(current_text, trial_text) &&
+              !ReplacesSettledTone(current_text, trial_text)))) {
             current_raw.swap(trial_raw);
             current_text.swap(trial_text);
             SecureEraseText(trial_text);
@@ -103,13 +180,7 @@ Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
         // The key does not belong to this syllable, and the syllable can no
         // longer grow. Close it and let the key open the next one.
         if (ReadsAsVietnamese(current_text)) {
-            result.raw_segments.push_back(current_raw);
-            result.segment_texts.push_back(current_text);
-            result.text += current_text;
-            SecureEraseText(current_raw);
-            current_raw.push_back(key);
-            SecureEraseText(current_text);
-            current_text = process(current_raw);
+            close_and_open(key);
             SecureEraseText(trial_text);
             continue;
         }
@@ -122,6 +193,10 @@ Composition Compose(std::wstring_view raw, const SyllableProcessor& process) {
         SecureEraseText(trial_text);
     }
 
+    if (text_stale) {
+        SecureEraseText(current_text);
+        current_text = process(current_raw);
+    }
     if (!current_raw.empty()) {
         result.raw_segments.push_back(current_raw);
         result.segment_texts.push_back(current_text);

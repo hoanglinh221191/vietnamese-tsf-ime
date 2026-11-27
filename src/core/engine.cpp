@@ -1176,14 +1176,67 @@ void SecureErase(free_typing::Composition& composition) {
     }
 }
 
-// Whether free typing splits `raw` into more than one syllable.
-bool IsJoinedRun(const std::wstring& raw, InputMethod method,
-                 CorrectionLevel correction_level) {
-    free_typing::Composition composition =
-        ComposeRun(raw, method, correction_level);
-    const bool joined = composition.raw_segments.size() > 1;
-    SecureErase(composition);
-    return joined;
+// Whether the syllables free typing split `raw` into are a capitalised name;
+// see Engine::IsCapitalisedNameRun for what that takes, which asks this only
+// of keys that start with a capital and hold no address.
+bool IsCapitalisedNameComposition(const free_typing::Composition& composition,
+                                  std::wstring_view raw, InputMethod method) {
+    if (composition.raw_segments.size() < 2 ||
+        composition.segment_texts.size() != composition.raw_segments.size()) {
+        return false;
+    }
+    std::vector<size_t> starts;
+    size_t offset = 0;
+    const bool vni = method == InputMethod::VNI;
+    for (size_t i = 0; i < composition.raw_segments.size(); ++i) {
+        if (!rules::IsValidVietnamese(composition.segment_texts[i], true)) {
+            return false;
+        }
+        const std::wstring& segment = composition.raw_segments[i];
+        size_t tone_keys = 0;
+        bool after_vowel = false;
+        for (const wchar_t key : segment) {
+            const wchar_t lower = rules::ToLower(key);
+            if (vni ? (lower >= L'0' && lower <= L'5')
+                    : (after_vowel && std::wstring_view(L"sfrxjz").find(lower) !=
+                                          std::wstring_view::npos)) {
+                ++tone_keys;
+            }
+            after_vowel = after_vowel || rules::IsVowel(lower);
+        }
+        if (tone_keys > 1) {
+            return false;
+        }
+        starts.push_back(offset);
+        offset += composition.raw_segments[i].length();
+    }
+    if (offset != raw.length()) {
+        return false;
+    }
+    bool any_transition = false;
+    for (size_t i = 1; i < raw.length(); ++i) {
+        const wchar_t before = raw[i - 1];
+        const wchar_t here = raw[i];
+        const bool lower_to_upper = before >= L'a' && before <= L'z' &&
+                                    here >= L'A' && here <= L'Z';
+        if (!lower_to_upper) {
+            continue;
+        }
+        any_transition = true;
+        if (std::find(starts.begin(), starts.end(), i) == starts.end()) {
+            return false;
+        }
+    }
+    return any_transition;
+}
+
+FreeTypingRunShape ShapeOf(const free_typing::Composition& composition,
+                           std::wstring_view raw, InputMethod method) {
+    FreeTypingRunShape shape;
+    shape.joined = composition.raw_segments.size() > 1;
+    shape.capitalised_name =
+        IsCapitalisedNameComposition(composition, raw, method);
+    return shape;
 }
 
 void AppendToneKey(std::wstring& raw, ToneMark tone, InputMethod method);
@@ -1293,9 +1346,16 @@ std::wstring ExpandQuickTelexOnset(const std::wstring& raw, bool& escaped) {
     return expanded;
 }
 
+// `shape`, when given, is set to the shape of the typed keys whenever the
+// split made for the text is a split of them - in free typing, unless Quick
+// Telex rewrote the onset - and left empty otherwise.
 ProcessedResult ProcessRun(const std::wstring& typed_raw, InputMethod method,
                            CorrectionLevel correction_level, bool free_typing,
-                           bool quick_telex) {
+                           bool quick_telex,
+                           std::optional<FreeTypingRunShape>* shape = nullptr) {
+    if (shape) {
+        shape->reset();
+    }
     bool quick_escaped = false;
     // The keys are read where they are unless Quick Telex rewrites them. Every
     // copy taken here is erased on the way out.
@@ -1315,6 +1375,9 @@ ProcessedResult ProcessRun(const std::wstring& typed_raw, InputMethod method,
     bool any_escaped = false;
     free_typing::Composition composition =
         ComposeRun(raw, method, correction_level, &any_escaped);
+    if (shape && (!expand_onset || expanded == typed_raw)) {
+        *shape = ShapeOf(composition, typed_raw, method);
+    }
 
     // The syllable still being typed may be a mistyped one, and the split will
     // have broken it apart at the mistyped key rather than around it. See
@@ -1710,11 +1773,15 @@ void Engine::ReprocessAfterSettingChange() {
         return;
     }
     raw_overflow_bypass_ = false;
+    std::optional<FreeTypingRunShape> shape;
     auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_,
-                          quick_telex_);
+                          quick_telex_, &shape);
     SecureErase(processed_word_);
     processed_word_ = std::move(res.word);
     has_escaped_ = res.has_escaped;
+    if (shape) {
+        RememberRunShape(*shape);
+    }
 }
 
 void Engine::SetEnglishProtectionLevel(EnglishProtectionLevel level) noexcept {
@@ -1847,9 +1914,17 @@ bool Engine::ProcessKey(wchar_t ch) {
     }
 
     raw_overflow_bypass_ = false;
-    auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_, quick_telex_);
-    processed_word_ = res.word;
+    // The split that makes the text also answers what the display and the
+    // commit will ask about the run, so it is kept rather than made again.
+    std::optional<FreeTypingRunShape> shape;
+    auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_,
+                          quick_telex_, &shape);
+    SecureErase(processed_word_);
+    processed_word_ = std::move(res.word);
     has_escaped_ = res.has_escaped;
+    if (shape) {
+        RememberRunShape(*shape);
+    }
     return true;
 }
 
@@ -1875,9 +1950,17 @@ bool Engine::Backspace() {
     }
 
     raw_overflow_bypass_ = false;
-    auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_, quick_telex_);
-    processed_word_ = res.word;
+    // The split that makes the text also answers what the display and the
+    // commit will ask about the run, so it is kept rather than made again.
+    std::optional<FreeTypingRunShape> shape;
+    auto res = ProcessRun(raw_keys_, method_, correction_level_, free_typing_,
+                          quick_telex_, &shape);
+    SecureErase(processed_word_);
+    processed_word_ = std::move(res.word);
     has_escaped_ = res.has_escaped;
+    if (shape) {
+        RememberRunShape(*shape);
+    }
     return true;
 }
 
@@ -2463,7 +2546,7 @@ const speller::CorrectionResult& Engine::CachedCorrection() const {
     // run ending on that key ("minhd") committed it. The syllable being typed
     // has its own repair in ProcessRun (free_typing_repair.hpp).
     const bool joined_run = free_typing_ && !raw_keys_.empty() &&
-                            IsJoinedRun(raw_keys_, method_, correction_level_);
+                            CurrentRunShape().joined;
     // The last result goes before the new one takes its place; assigned over,
     // its buffers would be freed with the old text still in them.
     SecureErase(correction_cache_result_.word);
@@ -2508,7 +2591,7 @@ bool Engine::KeepsTypedSpelling() const {
         return true;
     }
     return free_typing_ && !raw_keys_.empty() && !raw_overflow_bypass_ &&
-        IsJoinedRun(raw_keys_, method_, correction_level_);
+        CurrentRunShape().joined;
 }
 
 bool Engine::KeptBySmartContext() const {
@@ -2537,66 +2620,45 @@ bool Engine::IsCapitalisedNameRun() const {
         raw_keys_.find_first_of(L"_@./:") != std::wstring::npos) {
         return false;
     }
-    free_typing::Composition composition =
-        ComposeRun(raw_keys_, method_, correction_level_);
-    const bool name = IsCapitalisedNameComposition(composition);
-    SecureErase(composition);
-    return name;
+    return CurrentRunShape().capitalised_name;
 }
 
-bool Engine::IsCapitalisedNameComposition(
-    const free_typing::Composition& composition) const {
-    if (composition.raw_segments.size() < 2 ||
-        composition.segment_texts.size() != composition.raw_segments.size()) {
-        return false;
+FreeTypingRunShape Engine::CurrentRunShape() const {
+    if (run_shape_valid_ && run_shape_method_ == method_ &&
+        run_shape_level_ == correction_level_ && run_shape_raw_ == raw_keys_) {
+        return run_shape_;
     }
-    std::vector<size_t> starts;
-    size_t offset = 0;
-    const bool vni = method_ == InputMethod::VNI;
-    for (size_t i = 0; i < composition.raw_segments.size(); ++i) {
-        if (!rules::IsValidVietnamese(composition.segment_texts[i], true)) {
-            return false;
-        }
-        const std::wstring& segment = composition.raw_segments[i];
-        size_t tone_keys = 0;
-        bool after_vowel = false;
-        for (const wchar_t key : segment) {
-            const wchar_t lower = rules::ToLower(key);
-            if (vni ? (lower >= L'0' && lower <= L'5')
-                    : (after_vowel && std::wstring_view(L"sfrxjz").find(lower) !=
-                                          std::wstring_view::npos)) {
-                ++tone_keys;
-            }
-            after_vowel = after_vowel || rules::IsVowel(lower);
-        }
-        if (tone_keys > 1) {
-            return false;
-        }
-        starts.push_back(offset);
-        offset += composition.raw_segments[i].length();
-    }
-    if (offset != raw_keys_.length()) {
-        return false;
-    }
-    bool any_transition = false;
-    for (size_t i = 1; i < raw_keys_.length(); ++i) {
-        const wchar_t before = raw_keys_[i - 1];
-        const wchar_t here = raw_keys_[i];
-        const bool lower_to_upper = before >= L'a' && before <= L'z' &&
-                                    here >= L'A' && here <= L'Z';
-        if (!lower_to_upper) {
-            continue;
-        }
-        any_transition = true;
-        if (std::find(starts.begin(), starts.end(), i) == starts.end()) {
-            return false;
-        }
-    }
-    return any_transition;
+    free_typing::Composition composition =
+        ComposeRun(raw_keys_, method_, correction_level_);
+    const FreeTypingRunShape shape = ShapeOf(composition, raw_keys_, method_);
+    SecureErase(composition);
+    RememberRunShape(shape);
+    return shape;
+}
+
+// The shape of raw_keys_ as they are now, under the method and level now.
+void Engine::RememberRunShape(const FreeTypingRunShape& shape) const {
+    // Erased before it is assigned over, so that a buffer too small for the
+    // new keys is let go empty.
+    SecureErase(run_shape_raw_);
+    run_shape_raw_ = raw_keys_;
+    run_shape_method_ = method_;
+    run_shape_level_ = correction_level_;
+    run_shape_ = shape;
+    run_shape_valid_ = true;
+}
+
+void Engine::ClearRunShapeCache() noexcept {
+    SecureErase(run_shape_raw_);
+    run_shape_ = FreeTypingRunShape{};
+    run_shape_valid_ = false;
+    SecureErase(escape_prefix_);
+    escape_prefix_valid_ = false;
 }
 
 void Engine::SecureClear() {
     ClearCorrectionCache();
+    ClearRunShapeCache();
     SecureErase(raw_keys_);
     SecureErase(processed_word_);
     suppress_auto_correct_ = false;
@@ -2750,14 +2812,32 @@ bool Engine::EscapedWhileShownAsKeys() const {
     std::wstring prefix;
     prefix.reserve(raw_keys_.length());
     bool found = false;
-    for (const wchar_t key : raw_keys_) {
-        prefix.push_back(key);
+    // The shortest prefix that gives a key back depends on its own keys and
+    // nothing after them, so once found it stays the answer while the word
+    // grows past it. Searched for afresh on every display, it read the word
+    // again once per key before that one: in free typing, a millisecond on
+    // every key of a long run.
+    if (escape_prefix_valid_ && escape_prefix_method_ == method_ &&
+        escape_prefix_free_typing_ == free_typing_ &&
+        escape_prefix_quick_telex_ == quick_telex_ &&
+        raw_keys_.length() >= escape_prefix_.length() &&
+        raw_keys_.compare(0, escape_prefix_.length(), escape_prefix_) == 0) {
+        prefix.assign(escape_prefix_);
+        found = true;
+    }
+    for (size_t i = 0; !found && i < raw_keys_.length(); ++i) {
+        prefix.push_back(raw_keys_[i]);
         auto res = ProcessRun(prefix, method_, CorrectionLevel::Normal,
                               free_typing_, quick_telex_);
         SecureErase(res.word);
         if (res.has_escaped) {
             found = true;
-            break;
+            SecureErase(escape_prefix_);
+            escape_prefix_.assign(prefix);
+            escape_prefix_method_ = method_;
+            escape_prefix_free_typing_ = free_typing_;
+            escape_prefix_quick_telex_ = quick_telex_;
+            escape_prefix_valid_ = true;
         }
     }
     if (!found || prefix.length() < 2 ||

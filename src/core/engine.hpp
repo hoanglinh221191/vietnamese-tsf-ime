@@ -17,6 +17,14 @@ namespace free_typing {
 struct Composition;
 }
 
+// What free typing split a run of keys into, besides the text: whether it is
+// more than one syllable, and whether its syllables are a capitalised name
+// ("NguyeenxVawnAn") rather than code. See Engine::CurrentRunShape.
+struct FreeTypingRunShape {
+    bool joined = false;
+    bool capitalised_name = false;
+};
+
 struct ReconversionEdit {
     size_t start = 0;
     size_t end = 0;
@@ -292,8 +300,6 @@ private:
     // typing a run of capitalised syllables is a name, not camelCase.
     bool KeptBySmartContext() const;
     bool IsCapitalisedNameRun() const;
-    bool IsCapitalisedNameComposition(
-        const free_typing::Composition& composition) const;
     bool smart_context_protection_enabled_ = true;
     bool suppress_auto_correct_ = false;
     bool has_escaped_ = false;
@@ -340,6 +346,29 @@ private:
         EnglishProtectionLevel::Off;
     mutable bool correction_cache_free_typing_ = false;
     mutable bool correction_cache_valid_ = false;
+
+    // How free typing splits raw_keys_. The correction cache, the commit's
+    // KeepsTypedSpelling and smart context's name check each asked for it,
+    // and each split the run again: three or four splits a key on top of
+    // the one that made the text. Kept against the keys, method and level it
+    // was made with, as the correction is, and filled by the key that made
+    // the text when it can be. Wiped with the buffer in SecureClear().
+    FreeTypingRunShape CurrentRunShape() const;
+    void RememberRunShape(const FreeTypingRunShape& shape) const;
+    void ClearRunShapeCache() noexcept;
+    mutable std::wstring run_shape_raw_;
+    mutable InputMethod run_shape_method_ = InputMethod::Telex;
+    mutable CorrectionLevel run_shape_level_ = CorrectionLevel::Off;
+    mutable FreeTypingRunShape run_shape_;
+    mutable bool run_shape_valid_ = false;
+    // The shortest prefix of the keys that gives a key back, found by
+    // EscapedWhileShownAsKeys, and what it was read under. Wiped with the
+    // run shape.
+    mutable std::wstring escape_prefix_;
+    mutable InputMethod escape_prefix_method_ = InputMethod::Telex;
+    mutable bool escape_prefix_free_typing_ = false;
+    mutable bool escape_prefix_quick_telex_ = false;
+    mutable bool escape_prefix_valid_ = false;
 
     // Backspace after a key the corrector read as a mark: the key comes off
     // and the word is back as it was before it. See the definition.
