@@ -14523,6 +14523,74 @@ void test_free_typing_tone_key_or_onset() {
     }
 }
 
+void test_letter_tables_and_long_runs() {
+    std::cout << "\nRunning test_letter_tables_and_long_runs..." << std::endl;
+
+    // GetVowelData and ToLower read flat tables made from their switches; the
+    // answers are the switches'.
+    rules::VowelData vowel{};
+    assert_true(rules::GetVowelData(L'ự', vowel) && vowel.base == L'u' &&
+                    vowel.raw == L'ư' && vowel.tone == ToneMark::Dot &&
+                    !vowel.is_upper,
+                "tables: ự is u, ư, dot, small");
+    assert_true(rules::GetVowelData(L'Ấ', vowel) && vowel.base == L'a' &&
+                    vowel.raw == L'â' && vowel.tone == ToneMark::Sacute &&
+                    vowel.is_upper,
+                "tables: Ấ is a, â, acute, capital");
+    assert_true(rules::GetVowelData(L'Y', vowel) && vowel.base == L'y' && vowel.is_upper,
+                "tables: Y is a vowel");
+    assert_true(!rules::GetVowelData(L'b', vowel), "tables: b is no vowel");
+    assert_true(!rules::GetVowelData(L'đ', vowel), "tables: đ is no vowel");
+    assert_true(!rules::GetVowelData(L'ü', vowel), "tables: ü is no Vietnamese vowel");
+    assert_true(!rules::GetVowelData(L'中', vowel), "tables: 中, outside both ranges");
+    assert_true(rules::ToLower(L'Ấ') == L'ấ', "tables: Ấ lowers to ấ");
+    assert_true(rules::ToLower(L'Đ') == L'đ', "tables: Đ lowers to đ");
+    assert_true(rules::ToLower(L'Q') == L'q', "tables: Q lowers to q");
+    assert_true(rules::ToLower(L'Ü') == L'Ü', "tables: Ü is left as it is");
+    assert_true(rules::ToLower(L'Ж') == L'Ж', "tables: Ж, outside both ranges");
+    // Every capital in the two ranges lowers to the letter that raises back to it.
+    bool round_trips = true;
+    for (wchar_t c = 0; c < 0x1F00 && round_trips; ++c) {
+        const wchar_t lower = rules::ToLower(c);
+        round_trips = lower == c || rules::ToUpper(lower) == c;
+    }
+    assert_true(round_trips, "tables: ToLower and ToUpper agree over both ranges");
+
+    // A run with more letters than the word buffer keeps inside itself moves
+    // to the heap and reads as before: what it shows is what a run of the
+    // same keys built a key at a time shows.
+    for (const bool free_typing : {false, true}) {
+        Engine engine(InputMethod::Telex);
+        engine.SetFreeTyping(free_typing);
+        std::wstring keys;
+        while (keys.size() < 90) keys += L"thanhphoohoof";
+        keys.resize(90);
+        type_string(engine, keys);
+        const std::wstring shown = engine.GetDisplayString();
+        assert_true(!shown.empty(), "long run: something is shown");
+        Engine again(InputMethod::Telex);
+        again.SetFreeTyping(free_typing);
+        for (const wchar_t key : keys) {
+            again.ProcessKey(key);
+            (void)again.GetDisplayString();
+        }
+        assert_eq(again.GetDisplayString(), shown,
+                  std::string("long run, read key by key, as at once") +
+                      (free_typing ? " (free typing)" : ""));
+        // And taken back a letter at a time, the keys cut down in one probe.
+        std::wstring previous = shown;
+        bool shrinks = true;
+        for (int i = 0; i < 5 && shrinks; ++i) {
+            engine.BackspaceDisplayChar();
+            const std::wstring now = engine.GetDisplayString();
+            shrinks = now.size() < previous.size();
+            previous = now;
+        }
+        assert_true(shrinks, std::string("long run: each Backspace takes a letter") +
+                                 (free_typing ? " (free typing)" : ""));
+    }
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -14629,6 +14697,7 @@ int main() {
     test_review_quick_fixes();
     test_free_typing_split_and_caches();
     test_free_typing_tone_key_or_onset();
+    test_letter_tables_and_long_runs();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 

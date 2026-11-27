@@ -1,12 +1,17 @@
 #include "rules.hpp"
 #include "secure_text.hpp"
+#include <array>
 #include <cwctype>
 #include <vector>
 
 namespace vn_ime::core::rules {
 
-wchar_t ToLower(wchar_t c) {
-    if (c >= L'A' && c <= L'Z') return c - L'A' + L'a';
+namespace {
+
+// The lowercase of a capital vowel or Đ, as the switch spells it. ToLower and
+// GetVowelData read the tables below instead; this and VowelDataFromSwitch
+// are what the tables are made from.
+wchar_t LowerFromSwitch(wchar_t c) {
     switch (c) {
         case L'Á': return L'á'; case L'À': return L'à'; case L'Ả': return L'ả'; case L'Ã': return L'ã'; case L'Ạ': return L'ạ';
         case L'Ă': return L'ă'; case L'Ắ': return L'ắ'; case L'Ằ': return L'ằ'; case L'Ẳ': return L'ẳ'; case L'Ẵ': return L'ẵ'; case L'Ặ': return L'ặ';
@@ -24,6 +29,8 @@ wchar_t ToLower(wchar_t c) {
     }
     return c;
 }
+
+}  // namespace
 
 wchar_t ToUpper(wchar_t c) {
     if (c >= L'a' && c <= L'z') return c - L'a' + L'A';
@@ -70,7 +77,9 @@ std::wstring ApplyTypedCasing(std::wstring_view typed, std::wstring text) {
     return text;
 }
 
-bool GetVowelData(wchar_t c, VowelData& data) {
+namespace {
+
+bool VowelDataFromSwitch(wchar_t c, VowelData& data) {
     switch (c) {
         // Lowercase a
         case L'a': data = {L'a', L'a', ToneMark::None, false}; return true;
@@ -253,6 +262,83 @@ bool GetVowelData(wchar_t c, VowelData& data) {
         case L'Ỵ': data = {L'y', L'y', ToneMark::Dot, true}; return true;
     }
     return false;
+}
+
+// Every character the two switches know lies in Latin up to ư (U+01B0) or in
+// the Vietnamese block U+1EA0..U+1EF9, so they are read once into flat tables
+// over those two ranges. A character outside both still goes to the switch,
+// which leaves every answer as it was; only the time changes. The speller's
+// sweep over one 16-key token asks GetVowelData some 13,000 times and ToLower
+// some 10,000, and each switch compiled to a chain of comparisons.
+constexpr wchar_t kLatinTableEnd = 0x01B1;
+constexpr wchar_t kVietnameseTableStart = 0x1EA0;
+constexpr wchar_t kVietnameseTableEnd = 0x1EFA;
+
+struct LetterTables {
+    // base is L'\0' for a character that is no vowel.
+    std::array<VowelData, kLatinTableEnd> latin_vowels{};
+    std::array<VowelData, kVietnameseTableEnd - kVietnameseTableStart>
+        vietnamese_vowels{};
+    std::array<wchar_t, kLatinTableEnd> latin_lower{};
+    std::array<wchar_t, kVietnameseTableEnd - kVietnameseTableStart>
+        vietnamese_lower{};
+};
+
+LetterTables BuildLetterTables() {
+    LetterTables tables;
+    const auto fill = [](wchar_t c, VowelData& vowel, wchar_t& lower) {
+        VowelData found{};
+        vowel = VowelDataFromSwitch(c, found) ? found : VowelData{};
+        lower = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a')
+                                         : LowerFromSwitch(c);
+    };
+    for (size_t i = 0; i < tables.latin_vowels.size(); ++i) {
+        fill(static_cast<wchar_t>(i), tables.latin_vowels[i],
+             tables.latin_lower[i]);
+    }
+    for (size_t i = 0; i < tables.vietnamese_vowels.size(); ++i) {
+        fill(static_cast<wchar_t>(kVietnameseTableStart + i),
+             tables.vietnamese_vowels[i], tables.vietnamese_lower[i]);
+    }
+    return tables;
+}
+
+// Made on first use, which the compiler makes safe across threads, rather
+// than at load: a static initialiser elsewhere may ask for a vowel first.
+const LetterTables& Tables() {
+    static const LetterTables tables = BuildLetterTables();
+    return tables;
+}
+
+}  // namespace
+
+wchar_t ToLower(wchar_t c) {
+    if (c < 0x80) {
+        return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+    }
+    if (c < kLatinTableEnd) {
+        return Tables().latin_lower[c];
+    }
+    if (c >= kVietnameseTableStart && c < kVietnameseTableEnd) {
+        return Tables().vietnamese_lower[c - kVietnameseTableStart];
+    }
+    return LowerFromSwitch(c);
+}
+
+bool GetVowelData(wchar_t c, VowelData& data) {
+    const VowelData* entry = nullptr;
+    if (c < kLatinTableEnd) {
+        entry = &Tables().latin_vowels[c];
+    } else if (c >= kVietnameseTableStart && c < kVietnameseTableEnd) {
+        entry = &Tables().vietnamese_vowels[c - kVietnameseTableStart];
+    } else {
+        return VowelDataFromSwitch(c, data);
+    }
+    if (entry->base == L'\0') {
+        return false;
+    }
+    data = *entry;
+    return true;
 }
 
 wchar_t MakeVowel(wchar_t raw, ToneMark tone, bool is_upper) {

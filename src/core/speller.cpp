@@ -1302,6 +1302,7 @@ std::optional<CorrectionResult> TryDamerauLevenshteinCorrection(
     CorrectionLevel level) {
     if (level < CorrectionLevel::Experimental) return std::nullopt;
     std::wstring flat_lower = StripAllAccents(lower_word);
+    TextsZeroedOnExit erased_flat(flat_lower);
     // The same floor the adjacent-key sweep has, for the same reason, and it
     // was missing here: at two letters almost anything is one edit from a real
     // syllable, so this was rewriting 70 of the 676 two-letter tokens on both
@@ -2768,6 +2769,9 @@ CorrectionResult CorrectWordEx(
     std::wstring raw_lower;
     raw_lower.reserve(raw_keys.length());
     for (wchar_t c : raw_keys) raw_lower.push_back(rules::ToLower(c));
+    // Both are the word as typed, and every rule below may return: erased on
+    // the way out, whichever one does.
+    TextsZeroedOnExit erased_typed(lower_word, raw_lower);
 
     // Ahead of every rule, including the Normal ones: these spellings are the
     // finished word, not a word to be repaired.
@@ -2836,6 +2840,7 @@ CorrectionResult CorrectWordEx(
     // 2. Extract tone and flat representation
     ToneMark active_tone = ToneMark::None;
     std::wstring flat_word = StripTone(lower_word, active_tone);
+    TextsZeroedOnExit erased_flat(flat_word);
 
     // These two reorder or drop a keystroke, so the English gate covers them as
     // well even though they run from Normal upward. Reading the leading f or j
@@ -2924,6 +2929,7 @@ CorrectionResult CorrectWordEx(
         // Try replacing "uo" with "ươ"
         std::wstring flat_uo_replaced = ReplaceAll(flat_word, L"uo", L"ươ");
         std::wstring candidate = rules::ApplyTone(flat_uo_replaced, active_tone);
+        TextsZeroedOnExit erased_uo(flat_uo_replaced, candidate);
         if (IsInDictionary(candidate)) {
             result.word = PreserveCasing(word, candidate);
             result.kind = CorrectionKind::UoVowelSubstitution;
@@ -2933,8 +2939,11 @@ CorrectionResult CorrectWordEx(
             return result;
         }
 
-        // Try replacing "uo" with "uô"
+        // Try replacing "uo" with "uô". Each string is erased before it takes
+        // the next reading, so the first is not left in a buffer let go.
+        SecureEraseText(flat_uo_replaced);
         flat_uo_replaced = ReplaceAll(flat_word, L"uo", L"uô");
+        SecureEraseText(candidate);
         candidate = rules::ApplyTone(flat_uo_replaced, active_tone);
         if (IsInDictionary(candidate)) {
             result.word = PreserveCasing(word, candidate);
@@ -2954,6 +2963,7 @@ CorrectionResult CorrectWordEx(
         size_t horn_pair_pos = flat_word.find(L"\u01B0\u01A1");
         while (horn_pair_pos != std::wstring::npos) {
             std::wstring candidate = flat_word;
+            TextsZeroedOnExit erased_candidate(candidate);
             candidate[horn_pair_pos] = L'u';
             candidate[horn_pair_pos + 1] = rules::MakeVowel(L'\u01A1', active_tone, false);
             if (IsInDictionary(candidate)) {
@@ -2972,6 +2982,7 @@ CorrectionResult CorrectWordEx(
     if (IsAllowedMissingFinalTRawKeys(raw_lower) &&
         ShouldTryMissingFinalTCorrection(flat_word, active_tone)) {
         std::wstring corrected_flat(flat_word);
+        TextsZeroedOnExit erased_corrected(corrected_flat);
         if (EndsWith(corrected_flat, L"uye")) {
             corrected_flat.replace(corrected_flat.length() - 3, 3, L"uyê");
         } else if (EndsWith(corrected_flat, L"ie")) {
@@ -2981,6 +2992,7 @@ CorrectionResult CorrectWordEx(
         if (!corrected_flat.empty() && rules::IsVowel(corrected_flat.back())) {
             std::wstring flat_appended = corrected_flat + L"t";
             std::wstring candidate = rules::ApplyTone(flat_appended, active_tone);
+            TextsZeroedOnExit erased_candidate(flat_appended, candidate);
             if (IsInDictionary(candidate)) {
                 result.word = PreserveCasing(word, candidate);
                 result.kind = CorrectionKind::MissingFinalT;
@@ -3031,6 +3043,7 @@ CorrectionResult CorrectWordEx(
         if (vowel_indices.size() > 1) {
             for (size_t idx : vowel_indices) {
                 std::wstring candidate = flat_word;
+                TextsZeroedOnExit erased_candidate(candidate);
                 rules::VowelData vd;
                 if (rules::GetVowelData(flat_word[idx], vd)) {
                     candidate[idx] = rules::MakeVowel(vd.raw, active_tone, vd.is_upper);
@@ -3087,6 +3100,7 @@ CorrectionResult CorrectWordEx(
                 std::wstring candidate_flat = flat_word;
                 candidate_flat[i] = modified_char;
                 std::wstring candidate = rules::ApplyTone(candidate_flat, active_tone);
+                TextsZeroedOnExit erased_candidate(candidate_flat, candidate);
                 if (IsInDictionary(candidate)) {
                     result.word = PreserveCasing(word, candidate);
                     result.kind = CorrectionKind::MissingModifier;
@@ -3137,8 +3151,12 @@ CorrectionResult CorrectWordEx(
         if (!is_valid_vietnamese && !flat_word.empty() && rules::IsVowel(flat_word.back()) && active_tone != ToneMark::None) {
             const std::wstring common_final_consonants[] = { L"n", L"ng", L"t", L"c", L"p", L"m", L"nh", L"ch" };
             std::vector<std::wstring> matched_candidates;
+            matched_candidates.reserve(std::size(common_final_consonants));
+            const CandidatesZeroedOnExit erased_matched(matched_candidates);
             for (const auto& cons : common_final_consonants) {
-                std::wstring candidate = rules::ApplyTone(flat_word + cons, active_tone);
+                std::wstring with_final = flat_word + cons;
+                std::wstring candidate = rules::ApplyTone(with_final, active_tone);
+                TextsZeroedOnExit erased_candidate(with_final, candidate);
                 if (IsInDictionary(candidate)) {
                     if (std::find(matched_candidates.begin(), matched_candidates.end(), candidate) == matched_candidates.end()) {
                         matched_candidates.push_back(candidate);
@@ -3168,6 +3186,7 @@ CorrectionResult CorrectWordEx(
             
             // Check if swapped flat is a dictionary word with the active tone
             std::wstring candidate = rules::ApplyTone(swapped_flat, active_tone);
+            TextsZeroedOnExit erased_candidate(swapped_flat, candidate);
             if (IsInDictionary(candidate)) {
                 if (auto bounced = bounce_if_commoner(candidate)) {
                     return *bounced;
@@ -3186,8 +3205,11 @@ CorrectionResult CorrectWordEx(
         if (!is_valid_vietnamese && active_tone == ToneMark::None) {
             const ToneMark tones[] = { ToneMark::Sacute, ToneMark::Grave, ToneMark::Hook, ToneMark::Tilde, ToneMark::Dot };
             std::vector<std::wstring> matched_candidates;
+            matched_candidates.reserve(std::size(tones));
+            const CandidatesZeroedOnExit erased_matched(matched_candidates);
             for (auto t : tones) {
                 std::wstring candidate = rules::ApplyTone(flat_word, t);
+                TextsZeroedOnExit erased_candidate(candidate);
                 if (IsInDictionary(candidate)) {
                     if (std::find(matched_candidates.begin(), matched_candidates.end(), candidate) == matched_candidates.end()) {
                         matched_candidates.push_back(candidate);
@@ -3213,6 +3235,7 @@ CorrectionResult CorrectWordEx(
             std::wstring swapped_flat = flat_word;
             std::swap(swapped_flat[0], swapped_flat[1]);
             std::wstring candidate = rules::ApplyTone(swapped_flat, active_tone);
+            TextsZeroedOnExit erased_candidate(swapped_flat, candidate);
             if (IsInDictionary(candidate) && rules::IsValidVietnamese(candidate, false)) {
                 if (auto bounced = bounce_if_commoner(candidate)) {
                     return *bounced;

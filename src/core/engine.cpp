@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <windows.h>
 #include <cwctype>
 #include <vector>
@@ -27,6 +29,118 @@ struct Letter {
     // second a of "aa", the second d of "dd" - so that the same key pressed
     // straight after it can take the mark back. See TryProcessTelexKeys.
     size_t shaped_by_raw_index = static_cast<size_t>(-1);
+};
+
+// Zeroed field by field through a volatile reference, which the compiler may
+// not drop. This runs on every probe the speller makes, and SecureZeroMemory,
+// which stores a byte at a time here, made ordinary typing 9% slower.
+void EraseLetter(Letter& letter) noexcept {
+    volatile Letter& erased = letter;
+    erased.current = 0;
+    erased.original = 0;
+    erased.modified_by_w = false;
+    erased.raw_index = 0;
+    erased.is_escaped = false;
+    erased.shaped_by_raw_index = 0;
+}
+
+// The letters of the word ProcessRawKeysWith builds, which it does on every
+// call: the speller's sweep over one 16-key token calls it 200 to 450 times,
+// and as a std::vector each of those was an allocation and a free. Up to
+// kInlineLetters are kept inside the buffer itself - no syllable comes near
+// that, and the corrector gives up past 16 keys - and a longer run of keys
+// moves to the heap, the letters it leaves zeroed first.
+//
+// Letters are only ever added, so zeroing the ones it holds zeroes every one
+// it has held.
+class LetterBuffer {
+public:
+    static constexpr size_t kInlineLetters = 32;
+    using iterator = Letter*;
+    using const_iterator = const Letter*;
+    using reverse_iterator = std::reverse_iterator<Letter*>;
+    using const_reverse_iterator = std::reverse_iterator<const Letter*>;
+
+    LetterBuffer() noexcept = default;
+    LetterBuffer(const LetterBuffer&) = delete;
+    LetterBuffer& operator=(const LetterBuffer&) = delete;
+    ~LetterBuffer() { Erase(); }
+
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    Letter& operator[](size_t index) noexcept { return data_[index]; }
+    const Letter& operator[](size_t index) const noexcept { return data_[index]; }
+    Letter& back() noexcept { return data_[size_ - 1]; }
+    const Letter& back() const noexcept { return data_[size_ - 1]; }
+    iterator begin() noexcept { return data_; }
+    iterator end() noexcept { return data_ + size_; }
+    const_iterator begin() const noexcept { return data_; }
+    const_iterator end() const noexcept { return data_ + size_; }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rbegin() const noexcept {
+        return const_reverse_iterator(end());
+    }
+    const_reverse_iterator rend() const noexcept {
+        return const_reverse_iterator(begin());
+    }
+
+    void reserve(size_t wanted) {
+        if (wanted > capacity_) {
+            Grow(wanted);
+        }
+    }
+    void push_back(const Letter& letter) {
+        if (size_ == capacity_) {
+            Grow(capacity_ * 2);
+        }
+        std::construct_at(data_ + size_, letter);
+        ++size_;
+    }
+    iterator insert(iterator at, const Letter& letter) {
+        const size_t index = static_cast<size_t>(at - data_);
+        if (size_ == capacity_) {
+            Grow(capacity_ * 2);
+        }
+        if (index == size_) {
+            std::construct_at(data_ + size_, letter);
+        } else {
+            std::construct_at(data_ + size_, data_[size_ - 1]);
+            for (size_t i = size_ - 1; i > index; --i) {
+                data_[i] = data_[i - 1];
+            }
+            data_[index] = letter;
+        }
+        ++size_;
+        return data_ + index;
+    }
+    // Zeroes every letter and empties the buffer.
+    void Erase() noexcept {
+        for (size_t i = 0; i < size_; ++i) {
+            EraseLetter(data_[i]);
+        }
+        size_ = 0;
+    }
+
+private:
+    void Grow(size_t wanted) {
+        std::unique_ptr<Letter[]> grown(new Letter[wanted]);
+        for (size_t i = 0; i < size_; ++i) {
+            grown[i] = data_[i];
+        }
+        const size_t held = size_;
+        Erase();
+        heap_ = std::move(grown);
+        data_ = heap_.get();
+        capacity_ = wanted;
+        size_ = held;
+    }
+
+    alignas(Letter) unsigned char inline_[kInlineLetters * sizeof(Letter)];
+    std::unique_ptr<Letter[]> heap_;
+    Letter* data_ = reinterpret_cast<Letter*>(inline_);
+    size_t size_ = 0;
+    size_t capacity_ = kInlineLetters;
 };
 
 struct ProcessedResult {
@@ -191,24 +305,12 @@ bool IsKnownCodeFamilyToken(std::wstring_view token) noexcept {
 void SecureErase(std::wstring& value);
 
 // The letters of a word being built hold the typed text as a string does:
-// each keeps the letter shown and the key it came from. Zeroed field by field
-// through a volatile reference, which the compiler may not drop. This runs on
-// every probe the speller makes, and SecureZeroMemory, which stores a byte at
-// a time here, made ordinary typing 9% slower.
-void SecureErase(std::vector<Letter>& letters) noexcept {
-    for (Letter& letter : letters) {
-        volatile Letter& erased = letter;
-        erased.current = 0;
-        erased.original = 0;
-        erased.modified_by_w = false;
-        erased.raw_index = 0;
-        erased.is_escaped = false;
-        erased.shaped_by_raw_index = 0;
-    }
-    letters.clear();
+// each keeps the letter shown and the key it came from.
+void SecureErase(LetterBuffer& letters) noexcept {
+    letters.Erase();
 }
 
-bool HasDigits(const std::vector<Letter>& base_word) {
+bool HasDigits(const LetterBuffer& base_word) {
     for (const auto& l : base_word) {
         if (l.current >= L'0' && l.current <= L'9') {
             return true;
@@ -217,7 +319,7 @@ bool HasDigits(const std::vector<Letter>& base_word) {
     return false;
 }
 
-static bool HasUySequence(const std::vector<Letter>& base_word) {
+static bool HasUySequence(const LetterBuffer& base_word) {
     if (base_word.size() < 2) return false;
     for (size_t idx = 0; idx + 1 < base_word.size(); ++idx) {
         wchar_t first = rules::ToLower(base_word[idx].current);
@@ -233,7 +335,7 @@ static bool HasUySequence(const std::vector<Letter>& base_word) {
 // them yet. The horn key - Telex w, VNI 7 - puts it there for both methods;
 // anything typed after the o (hương, thương, hươu) horns the u as well again,
 // in SynchronizeHornModification.
-static bool IsOpenHuoOrThuo(const std::vector<Letter>& base_word, size_t u_idx, size_t o_idx) {
+static bool IsOpenHuoOrThuo(const LetterBuffer& base_word, size_t u_idx, size_t o_idx) {
     if (u_idx + 1 != o_idx || o_idx + 1 != base_word.size()) {
         return false;
     }
@@ -251,7 +353,7 @@ bool TryProcessTelexKeys(
     wchar_t lch,
     size_t i,
     const std::wstring& raw,
-    std::vector<Letter>& base_word,
+    LetterBuffer& base_word,
     wchar_t& last_tone_key,
     bool& prev_w_consumed,
     CorrectionLevel correction_level,
@@ -548,7 +650,7 @@ bool TryProcessVNIKeys(
     wchar_t ch,
     wchar_t lch,
     size_t i,
-    std::vector<Letter>& base_word,
+    LetterBuffer& base_word,
     wchar_t& last_mod_key,
     bool skip_vni_processing,
     CorrectionLevel correction_level) {
@@ -666,7 +768,7 @@ bool TryProcessVNIKeys(
     return processed;
 }
 
-void SynchronizeHornModification(std::vector<Letter>& base_word) {
+void SynchronizeHornModification(LetterBuffer& base_word) {
     bool has_u_vowel = false;
     bool has_o_vowel = false;
     bool has_horn = false;
@@ -715,7 +817,7 @@ void SynchronizeHornModification(std::vector<Letter>& base_word) {
 ProcessedResult ProcessRawKeysWith(const std::wstring& raw, InputMethod method,
                                    CorrectionLevel correction_level,
                                    bool w_waits_for_vowel) {
-    std::vector<Letter> base_word;
+    LetterBuffer base_word;
     base_word.reserve(raw.length());
     ToneMark active_tone = ToneMark::None;
 
@@ -2295,34 +2397,45 @@ bool Engine::BackspaceBackToVietnamese() {
 // the screen cannot see: a key given back by doubling ("there", typed therre,
 // less its e is "therr", ther - rebuilt it was "ther", thẻ) and the order the
 // marks were typed in.
+//
+// One probe serves every length, its keys cut back one at a time. It was a
+// copy of the whole engine per length, every string and cache in it, made and
+// erased again for each key taken off.
 bool Engine::TakeKeysBackTo(const std::wstring& target) {
-    for (size_t length = raw_keys_.length() - 1; length > 0; --length) {
-        Engine probe = *this;
-        probe.raw_backspace_mode_ = RawBackspaceMode::None;
-        probe.ClearBackspaceDisplay();
+    if (raw_keys_.length() < 2) {
+        return false;
+    }
+    Engine probe = *this;
+    probe.raw_backspace_mode_ = RawBackspaceMode::None;
+    probe.ClearBackspaceDisplay();
+    probe.suppress_auto_correct_ = true;
+    bool matches = false;
+    for (size_t length = raw_keys_.length() - 1; length > 0 && !matches;
+         --length) {
+        // A string cut shorter keeps what was past its new end in its buffer,
+        // where erasing the string later does not reach: zeroed first.
+        ZeroChars(probe.raw_keys_.data() + length,
+                  probe.raw_keys_.length() - length);
         probe.raw_keys_.resize(length);
         auto res = ProcessRun(probe.raw_keys_, method_, correction_level_,
                               free_typing_, quick_telex_);
-        probe.processed_word_ = res.word;
+        SecureErase(probe.processed_word_);
+        probe.processed_word_ = std::move(res.word);
         probe.has_escaped_ = res.has_escaped;
-        probe.suppress_auto_correct_ = true;
-        const bool matches = probe.GetDisplayString() == target;
-        if (matches) {
-            SecureErase(raw_keys_);
-            SecureErase(processed_word_);
-            raw_keys_ = probe.raw_keys_;
-            processed_word_ = std::move(res.word);
-            has_escaped_ = res.has_escaped;
-            suppress_auto_correct_ = true;
-        } else {
-            SecureErase(res.word);
-        }
-        probe.SecureClear();
-        if (matches) {
-            return true;
-        }
+        std::wstring shown = probe.GetDisplayString();
+        matches = shown == target;
+        SecureErase(shown);
     }
-    return false;
+    if (matches) {
+        SecureErase(raw_keys_);
+        SecureErase(processed_word_);
+        raw_keys_ = probe.raw_keys_;
+        processed_word_ = probe.processed_word_;
+        has_escaped_ = probe.has_escaped_;
+        suppress_auto_correct_ = true;
+    }
+    probe.SecureClear();
+    return matches;
 }
 
 // The first Backspace on a VNI word gone wrong: its letters stay, its mark
@@ -2922,6 +3035,7 @@ EngineDisplayResult Engine::ComputeDisplayResult() const {
     for (wchar_t c : corrected) {
         lower_corrected.push_back(rules::ToLower(c));
     }
+    TextsZeroedOnExit erased_lower(lower_corrected);
 
     if (speller::IsInDictionary(lower_corrected)) {
         display_result.text = corrected;

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace vn_ime::core {
 
@@ -46,6 +47,27 @@ public:
 
 private:
     std::array<std::wstring*, sizeof...(Texts)> texts_;
+};
+
+// The same for a list of strings: each one zeroed where it is, then the list
+// emptied. A short string keeps its letters inside itself, in the list's own
+// buffer, so the list must not grow while it is guarded - a list that moves
+// frees the old buffer with them in it. Reserve it up front.
+class CandidatesZeroedOnExit {
+public:
+    explicit CandidatesZeroedOnExit(std::vector<std::wstring>& texts) noexcept
+        : texts_(&texts) {}
+    ~CandidatesZeroedOnExit() {
+        for (std::wstring& text : *texts_) {
+            ZeroText(text);
+        }
+        texts_->clear();
+    }
+    CandidatesZeroedOnExit(const CandidatesZeroedOnExit&) = delete;
+    CandidatesZeroedOnExit& operator=(const CandidatesZeroedOnExit&) = delete;
+
+private:
+    std::vector<std::wstring>* texts_;
 };
 
 }  // namespace vn_ime::core
