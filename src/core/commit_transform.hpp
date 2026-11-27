@@ -385,6 +385,16 @@ inline CommitTransformDecision DecideCommitTransformInNewStyle(
         }
     }
 
+    // Not gated on keeps_typed_spelling, unlike the repair above, and on
+    // purpose. In free typing that flag is set for every joined run, so the
+    // gate would switch the splitter off in exactly the mode where a joined
+    // run is typed - "vieetjnam" shows việtnam and lands as Việt Nam. Free
+    // typing does not turn the splitter on: it raises the level to Advanced,
+    // and the splitter runs at Experimental with its own box ticked. A typist
+    // who has ticked both has asked for both, so the settings window and the
+    // tray say what that does when free typing is switched on with it - see
+    // FreeTypingSplitsJoinedRunsNote in config-app/main.cpp. The same holds
+    // for Fuzzy Input above, which is off unless chosen.
     if (request.enable_auto_word_segmentation &&
         request.delimiter == L' ' && !request.secure_input &&
         request.correction_level == CorrectionLevel::Experimental &&

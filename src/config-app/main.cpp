@@ -1750,7 +1750,25 @@ std::wstring GetTrayTooltip() {
 // the pair corpus it broke nothing. But a typist who finds any guessing
 // intrusive should be told plainly where the switch is, rather than left to
 // discover that the correction level is what controls it.
-void ShowFreeTypingNote(HWND hwndDlg, bool level_raised) {
+// Free typing with Split joined words also on. Free typing keeps a joined run
+// as one word while it is typed, and Space still splits it: the commit does
+// not read free typing's "keep the spelling" flag for the splitter, since
+// that flag is set on every joined run (see core/commit_transform.hpp). Free
+// typing never turns the splitter on - it raises the level to Advanced, and
+// the splitter needs Experimental and its own box - so this only arises when
+// a typist has ticked both, and is said then. Short enough for a balloon.
+const wchar_t* FreeTypingSplitsJoinedRunsNote(bool english) {
+    return english
+        ? L"Split joined words is on too, so Space still splits a joined run "
+          L"into words: \"vieetjnam\" shows as việtnam and goes in as two. "
+          L"Turn Split joined words off to keep joined runs as typed."
+        : L"Tách từ dính cũng đang bật, nên khi bấm Space chữ gõ liền vẫn bị "
+          L"tách: \"vieetjnam\" hiện việtnam nhưng ra hai từ. Muốn giữ nguyên "
+          L"chữ gõ liền, hãy tắt Tách từ dính.";
+}
+
+void ShowFreeTypingNote(HWND hwndDlg, bool level_raised,
+                        bool splits_joined_runs) {
     const bool english = IsMainDialogEnglish(hwndDlg);
     std::wstring text = english
         ? (level_raised
@@ -1779,6 +1797,10 @@ void ShowFreeTypingNote(HWND hwndDlg, bool level_raised) {
           L"có thể đoán sai.\n\n"
           L"Nếu thấy vướng, hãy đưa Mức sửa lỗi về Bình thường. Gõ tự do vẫn "
           L"chạy, chỉ phần phỏng đoán là tắt.";
+    if (splits_joined_runs) {
+        text += L"\n\n";
+        text += FreeTypingSplitsJoinedRunsNote(english);
+    }
     MessageBoxW(hwndDlg, text.c_str(),
                 english ? L"Free typing - Neokey" : L"Gõ tự do - Neokey",
                 MB_OK | MB_ICONINFORMATION);
@@ -3686,6 +3708,21 @@ void ShowFreeTypingLevelBalloon(HWND hwnd, bool free_typing_on,
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+// Free typing switched on from the tray with Split joined words already on:
+// see FreeTypingSplitsJoinedRunsNote.
+void ShowFreeTypingSplitterBalloon(HWND hwnd, bool vietnamese) {
+    NOTIFYICONDATAW nid = { 0 };
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd;
+    nid.uID = IDI_TRAY_ICON;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    wcscpy_s(nid.szInfoTitle, L"Neokey");
+    wcsncpy_s(nid.szInfo, FreeTypingSplitsJoinedRunsNote(!vietnamese),
+              _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 // The other service is the user's to keep or to close, so nothing is done to
 // it. This only makes the collision visible: from inside a text box it looks
 // exactly like Neokey misbehaving, and that is what gets reported.
@@ -4839,6 +4876,17 @@ INT_PTR CALLBACK DialogProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPara
                                 0);
                         }
                     }
+                    // The other way round from ShowFreeTypingNote: free typing
+                    // was on first.
+                    if (IsDlgButtonChecked(hwndDlg, IDC_CHECK_FREE_TYPING) ==
+                        BST_CHECKED) {
+                        const bool english = IsMainDialogEnglish(hwndDlg);
+                        MessageBoxW(hwndDlg,
+                                    FreeTypingSplitsJoinedRunsNote(english),
+                                    english ? L"Split joined words - Neokey"
+                                            : L"Tách từ dính - Neokey",
+                                    MB_OK | MB_ICONINFORMATION);
+                    }
                 }
                 return TRUE;
             } else if (controlId == IDC_CHECK_FREE_TYPING &&
@@ -4862,7 +4910,12 @@ INT_PTR CALLBACK DialogProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPara
                     } else {
                         g_dialogLevelBeforeFreeTyping.reset();
                     }
-                    ShowFreeTypingNote(hwndDlg, wanted != current);
+                    ShowFreeTypingNote(
+                        hwndDlg, wanted != current,
+                        wanted == CorrectionLevel::Experimental &&
+                            IsDlgButtonChecked(
+                                hwndDlg, IDC_CHECK_AUTO_WORD_SEGMENTATION) ==
+                                BST_CHECKED);
                 } else {
                     if (g_dialogLevelBeforeFreeTyping &&
                         current == CorrectionLevelForFreeTyping(
@@ -5580,7 +5633,15 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
                               *config.correction_level_before_free_typing)
                         : -1,
                     saved ? L"true" : L"false");
-                if (saved && config.auto_correct_level != level_before) {
+                if (saved && config.enable_free_typing &&
+                    NormalizeAutoWordSegmentationEnabled(
+                        config.enable_auto_word_segmentation,
+                        config.auto_correct_level)) {
+                    // Already at Experimental, so the level did not move and
+                    // the splitter is what there is to say.
+                    ShowFreeTypingSplitterBalloon(hwnd,
+                                                  config.typing_mode == 0);
+                } else if (saved && config.auto_correct_level != level_before) {
                     ShowFreeTypingLevelBalloon(
                         hwnd, config.enable_free_typing,
                         config.auto_correct_level, config.typing_mode == 0);
