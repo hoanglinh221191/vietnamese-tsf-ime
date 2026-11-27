@@ -334,6 +334,26 @@ bool TryProcessTelexKeys(
             SecureErase(candidate);
             return plausible;
         };
+        // A late d crosses the oo of đoòng only when what it makes is a
+        // syllable, or one still waiting for its tone, with its final already
+        // typed. "dooongd" is đoong and "dooocsd" đoóc; "deeed" is deed and
+        // "dooodle" doodle, whose doubled vowels were given back to type the
+        // English, and đee or đoo half way is not a reason to take the first d.
+        const auto late_d_closes_syllable = [&](size_t target, bool upper) {
+            std::wstring candidate;
+            candidate.reserve(base_word.size());
+            for (size_t k = 0; k < base_word.size(); ++k) {
+                candidate.push_back(k == target ? (upper ? L'Đ' : L'đ')
+                                                : base_word[k].current);
+            }
+            const bool closed = !candidate.empty() &&
+                !rules::IsVowel(candidate.back()) &&
+                rules::ValidateVietnameseSyllable(candidate) !=
+                    rules::SyllableValidity::Invalid;
+            SecureErase(candidate);
+            return closed;
+        };
+        bool crossed_given_back_vowel = false;
         for (size_t it_idx = base_word.size(); it_idx > 0; --it_idx) {
             size_t idx = it_idx - 1;
             auto& letter = base_word[idx];
@@ -344,7 +364,16 @@ bool TryProcessTelexKeys(
             // leaving the English word no key to be typed with. Likewise
             // "xooong" is xoong, not a fourth o reaching back for a
             // circumflex.
+            //
+            // Except a d after given-back vowels, which is not asking for them
+            // back: the oo of Sơn Đoòng is typed ooo, and its đ typed late
+            // stopped there - "dooongdf" was doòngd. It may go on to the d,
+            // under late_d_closes_syllable.
             if (letter.is_escaped) {
+                if (lch == L'd' && rules::IsVowel(letter.current)) {
+                    crossed_given_back_vowel = true;
+                    continue;
+                }
                 break;
             }
             wchar_t cur = letter.current;
@@ -380,6 +409,10 @@ bool TryProcessTelexKeys(
                 break;
             }
             else if (lch == L'd' && cur_low == L'd') {
+                if (crossed_given_back_vowel &&
+                    !late_d_closes_syllable(idx, is_upper)) {
+                    break;
+                }
                 letter.current = is_upper ? L'Đ' : L'đ';
                 letter.shaped_by_raw_index = i;
                 modified = true;

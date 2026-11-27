@@ -14055,6 +14055,21 @@ void test_closed_rhymes_oo_and_khoe() {
                   "Backspace and the last letter again give back " + to_utf8(shown));
     }
 
+    // A d typed late for đ stopped at the given-back oo: "dooongdf" was
+    // doòngd, so đoòng could only be typed with its dd first. It crosses an
+    // oo now when what it makes has its final typed, and only then: the
+    // doubled vowels of deed and doodle were given back to type the English.
+    for (const auto& [keys, expected] : std::initializer_list<std::pair<const wchar_t*, const wchar_t*>>{
+             {L"dooongdf", L"đoòng"}, {L"dooongfd", L"đoòng"}, {L"DOOONGDF", L"ĐOÒNG"},
+             {L"ddooongf", L"đoòng"}, {L"dooocsd", L"đoóc"},
+             {L"deeed", L"deed"}, {L"dooodle", L"doodle"}, {L"daaad", L"daad"},
+             {L"dongdf", L"đòng"}, {L"duowngdf", L"đường"}}) {
+        Engine engine(InputMethod::Telex);
+        type_string(engine, keys);
+        assert_eq(engine.GetDisplayString(), std::wstring(expected),
+                  "A late d and given-back vowels: " + to_utf8(keys));
+    }
+
     // L4: the dictionary keeps oe in the new style only. khóe and khỏe sat
     // beside khoé and khoẻ, and the pairs for sức khỏe went to the old one,
     // which the engine never produces.
