@@ -7,6 +7,7 @@
 
 #include "fuzzy_bigrams.hpp"
 #include "rules.hpp"
+#include "secure_text.hpp"
 #include "speller.hpp"
 
 namespace vn_ime::core {
@@ -21,6 +22,13 @@ struct CandidateSet {
 
     std::array<Candidate, kMaxFuzzyInputCandidates> values;
     size_t size = 0;
+
+    // Every candidate is the typed token with a letter or a mark changed.
+    ~CandidateSet() {
+        for (Candidate& candidate : values) {
+            ZeroText(candidate.value);
+        }
+    }
 
     void Add(std::wstring candidate, FuzzyInputFlags matched_flags) {
         if (candidate.empty()) {
@@ -55,6 +63,20 @@ std::wstring Lowercase(std::wstring_view token) {
         lower.push_back(rules::ToLower(character));
     }
     return lower;
+}
+
+// A token as the decision reads it: lowercase, and in the new tone style.
+// The dictionary, the pair table and the directional rules all spell oa, oe
+// and uy that way - xoá, uỷ, thuỵ - and with the old style chosen the screen,
+// so every token handed in here, says xóa, ủy, thụy. The candidates made from
+// those were compared with the table's syllables as strings and matched
+// nothing: "soá ký", "uỹ ban" and "thuỵ xĩ" were put right in the new style
+// and left alone in the old.
+std::wstring LowercaseInNewStyle(std::wstring_view token) {
+    std::wstring lower = Lowercase(token);
+    std::wstring restyled = rules::ToNewStyleTonePlacement(lower);
+    ZeroText(lower);
+    return restyled;
 }
 
 bool IsEligibleToken(std::wstring_view token) {
@@ -357,9 +379,14 @@ FuzzyInputDecision DecideFuzzyInput(
         return {};
     }
 
-    const std::wstring lower_current = Lowercase(current_token);
+    // What the decision keeps as the original is the tokens as they were
+    // given, in whatever style the screen has; the replacement comes out in
+    // the new style, and the commit restyles it to the user's.
+    std::wstring lower_current = LowercaseInNewStyle(current_token);
+    TextsZeroedOnExit erased_current(lower_current);
     if (IsEligibleToken(previous_token)) {
-        const std::wstring lower_previous = Lowercase(previous_token);
+        std::wstring lower_previous = LowercaseInNewStyle(previous_token);
+        TextsZeroedOnExit erased_previous(lower_previous);
         FuzzyInputDecision bigram = DecideDirectionalBigram(
             previous_token, current_token, lower_previous, lower_current,
             flags);

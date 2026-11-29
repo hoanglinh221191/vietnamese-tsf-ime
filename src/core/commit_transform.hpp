@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "fuzzy_input.hpp"
 #include "rules.hpp"
+#include "secure_text.hpp"
 #include "speller.hpp"
 
 namespace vn_ime::core {
@@ -46,6 +47,11 @@ struct CommitTransformRequest {
     EnglishProtectionLevel english_protection_level =
         EnglishProtectionLevel::Balanced;
     bool smart_context_protection = true;
+    // Engine::SetUnderscoreAsSeparator. With it on, "nguyeenx_hoafng" is
+    // syllables, not a code token, and the commit reads a token the way
+    // typing did. Typing ends a word at the underscore then, so a token with
+    // one in it seldom gets here; it is passed so that the two never differ.
+    bool underscore_starts_new_word = false;
 };
 
 enum class CommitRewriteScope : uint8_t {
@@ -222,9 +228,11 @@ inline bool IsNarrowSegmentationProtectedToken(
     std::wstring_view raw_token,
     bool smart_context_protection = true,
     EnglishProtectionLevel english_protection_level =
-        EnglishProtectionLevel::Balanced) {
+        EnglishProtectionLevel::Balanced,
+    bool underscore_starts_new_word = false) {
     if (smart_context_protection &&
-        ClassifySmartContextToken(raw_token) != SmartContextKind::None) {
+        ClassifySmartContextToken(raw_token, underscore_starts_new_word) !=
+            SmartContextKind::None) {
         return true;
     }
     return english_protection_level != EnglishProtectionLevel::Off &&
@@ -276,7 +284,8 @@ inline CommitTransformDecision DecideCommitTransformInNewStyle(
         request.display_token.empty() ||
         IsNarrowSegmentationProtectedToken(
             request.raw_token, request.smart_context_protection,
-            request.english_protection_level);
+            request.english_protection_level,
+            request.underscore_starts_new_word);
     // Fuzzy Input evaluates the VNI/Telex-normalized surface before the
     // spelling engine. The host source remains display_token because that is
     // the exact text that must be verified before any replacement.
@@ -292,7 +301,11 @@ inline CommitTransformDecision DecideCommitTransformInNewStyle(
             request.fuzzy_input_flags);
         if (fuzzy.Changed()) {
             if (fuzzy.scope == FuzzyInputScope::CurrentToken) {
-                if (fuzzy.replacement != request.display_token) {
+                std::wstring display_new_style =
+                    rules::ToNewStyleTonePlacement(request.display_token);
+                const bool changed = fuzzy.replacement != display_new_style;
+                ZeroText(display_new_style);
+                if (changed) {
                     decision.text = std::move(fuzzy.replacement);
                     decision.undo_text = std::move(fuzzy.original);
                     decision.transform_kind =
@@ -317,10 +330,21 @@ inline CommitTransformDecision DecideCommitTransformInNewStyle(
                         fuzzy.replacement.data() + replacement_separator + 1,
                         fuzzy.replacement.length() -
                             replacement_separator - 1);
+                    // The replacement is in the new style and the screen in
+                    // the user's, so they are compared in the new style: with
+                    // the old one, "thụy" against the pair's "thuỵ" read as
+                    // a change, and "thụy xĩ" rewrote both words to put right
+                    // the second.
+                    std::wstring previous_new_style =
+                        rules::ToNewStyleTonePlacement(request.previous_token);
+                    std::wstring display_new_style =
+                        rules::ToNewStyleTonePlacement(request.display_token);
                     const bool previous_changed =
-                        replacement_previous != request.previous_token;
+                        replacement_previous != previous_new_style;
                     const bool current_changed =
-                        replacement_current != request.display_token;
+                        replacement_current != display_new_style;
+                    ZeroText(previous_new_style);
+                    ZeroText(display_new_style);
 
                     if (!previous_changed && current_changed) {
                         decision.text.assign(replacement_current);

@@ -12972,6 +12972,7 @@ VietnameseIME::ApplyCompositionCommitTransforms(
                         engine_.KeepsTypedSpelling(),
                         engine_.GetEnglishProtectionLevel(),
                         engine_.GetSmartContextProtection(),
+                        engine_.GetUnderscoreAsSeparator(),
                     });
                 if (decision.RequiresRewrite()) {
                     bool rewrite_succeeded = false;
@@ -13181,6 +13182,7 @@ VietnameseIME::BuildDirectCommitTransformDecision(
         engine_.KeepsTypedSpelling(),
         engine_.GetEnglishProtectionLevel(),
         engine_.GetSmartContextProtection(),
+        engine_.GetUnderscoreAsSeparator(),
     });
     if (shorthand_applied) {
         // The pure request sees the expanded text, while the host still owns

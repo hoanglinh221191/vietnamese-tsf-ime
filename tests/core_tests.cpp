@@ -14591,6 +14591,74 @@ void test_letter_tables_and_long_runs() {
     }
 }
 
+void test_commit_tone_style_and_underscore() {
+    std::cout << "\nRunning test_commit_tone_style_and_underscore..." << std::endl;
+
+    // Fuzzy Input reads the tokens in the new tone style whatever the screen
+    // has, so the old style gets the same repairs, restyled.
+    const auto commit = [](bool new_style, std::wstring_view previous,
+                           std::wstring_view keys) {
+        Engine engine(InputMethod::Telex);
+        engine.SetNewStyleTonePlacement(new_style);
+        type_string(engine, keys);
+        const std::wstring raw = engine.GetRawString();
+        const std::wstring shown = engine.GetDisplayString();
+        const std::wstring pre = engine.GetPreCorrectionDisplayString();
+        CommitTransformRequest request;
+        request.raw_token = raw;
+        request.display_token = shown;
+        request.method = InputMethod::Telex;
+        request.correction_level = engine.GetCorrectionLevel();
+        request.delimiter = L' ';
+        request.enable_fuzzy_input = true;
+        request.fuzzy_input_flags = kAllFuzzyInputFlags;
+        request.previous_token = previous;
+        request.allow_previous_token_rewrite = true;
+        request.pre_speller_token = pre;
+        request.new_style_tone_placement = new_style;
+        request.keeps_typed_spelling = engine.KeepsTypedSpelling();
+        return DecideCommitTransform(request);
+    };
+    {
+        const CommitTransformDecision fresh = commit(true, L"soá", L"kys");
+        const CommitTransformDecision old = commit(false, L"sóa", L"kys");
+        assert_eq(fresh.text, L"xoá ký", "fuzzy, new style: soá ký is xoá ký");
+        assert_eq(old.text, L"xóa ký", "fuzzy, old style: sóa ký is xóa ký");
+        assert_true(old.RequiresRewrite() &&
+                        old.rewrite_scope == CommitRewriteScope::PreviousAndCurrent,
+                    "fuzzy, old style: both words are rewritten");
+        assert_eq(old.undo_text, L"sóa ký", "fuzzy, old style: undo gives back what was on screen");
+    }
+    {
+        const CommitTransformDecision old = commit(false, L"ũy", L"ban");
+        assert_eq(old.text, L"ủy ban", "fuzzy, old style: ũy ban is ủy ban");
+    }
+    {
+        const CommitTransformDecision fresh = commit(true, L"thuỵ", L"xix");
+        const CommitTransformDecision old = commit(false, L"thụy", L"xix");
+        assert_eq(fresh.text, L"sĩ", "fuzzy, new style: thuỵ xĩ puts right the second word");
+        assert_eq(old.text, L"sĩ", "fuzzy, old style: thụy xĩ puts right the second word");
+        assert_true(old.rewrite_scope == CommitRewriteScope::CurrentToken,
+                    "fuzzy, old style: and leaves thụy alone");
+    }
+
+    // The underscore setting reaches the commit's protection, as it reaches
+    // typing's.
+    assert_true(IsNarrowSegmentationProtectedToken(L"user_name"),
+                "underscore: user_name is code by default");
+    assert_true(!IsNarrowSegmentationProtectedToken(
+                    L"user_name", true, EnglishProtectionLevel::Balanced, true),
+                "underscore: not when underscores separate words");
+    assert_true(IsNarrowSegmentationProtectedToken(
+                    L"userName", true, EnglishProtectionLevel::Balanced, true),
+                "underscore: camelCase is code either way");
+    {
+        CommitTransformRequest request;
+        assert_true(!request.underscore_starts_new_word,
+                    "underscore: a request starts with the setting off");
+    }
+}
+
 int main() {
     test_tray_input_mode_transport();
     SetConsoleOutputCP(CP_UTF8);
@@ -14698,6 +14766,7 @@ int main() {
     test_free_typing_split_and_caches();
     test_free_typing_tone_key_or_onset();
     test_letter_tables_and_long_runs();
+    test_commit_tone_style_and_underscore();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 
