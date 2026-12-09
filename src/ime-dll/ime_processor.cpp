@@ -736,6 +736,23 @@ void SecureEraseBuffer(wchar_t* buffer, size_t count) {
     }
 }
 
+// Runs `erase` when the scope ends, whichever return leaves it: for the copies
+// of a document's text that a function holds across many early returns, where
+// one missed return is one copy freed with the text still in it.
+//
+//     const ErasedOnExit erase_copies([&] { SecureEraseString(window); });
+template <typename Erase>
+class ErasedOnExit final {
+public:
+    explicit ErasedOnExit(Erase erase) noexcept : erase_(std::move(erase)) {}
+    ~ErasedOnExit() { erase_(); }
+    ErasedOnExit(const ErasedOnExit&) = delete;
+    ErasedOnExit& operator=(const ErasedOnExit&) = delete;
+
+private:
+    Erase erase_;
+};
+
 bool IsValidCompositionChar(wchar_t ch, core::InputMethod method) {
     if (method == core::InputMethod::Telex || method == core::InputMethod::SimpleTelex) {
         return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
@@ -1414,6 +1431,10 @@ struct ResolvedReconversionTarget {
     // the two it is only becomes clear next to the control's own text length,
     // so the finding is reported rather than judged here.
     bool host_reported_no_text = false;
+    // All three reads succeeded and at least one of them held text: the store
+    // describes what is on screen. Unlike host_reported_no_text this can only
+    // be true of a working store, so it settles the question for the host.
+    bool host_described_text = false;
 };
 
 struct ResolvedBrowserUrlToken {
@@ -1487,6 +1508,7 @@ HRESULT ResolveBrowserUrlTokenBeforeCaret(
         return hr;
     }
     std::wstring suggestion;
+    const ErasedOnExit erase_suggestion([&] { SecureEraseString(suggestion); });
     if (!is_empty &&
         !ReadBrowserUrlSuggestion(ec, selection_range, &suggestion)) {
         return S_FALSE;
@@ -1605,8 +1627,9 @@ HRESULT ResolveBrowserUrlTokenBeforeCaret(
         const HRESULT verify_hr = token_range->GetText(
             ec, 0, verify_buf.data(),
             static_cast<ULONG>(verify_buf.size()), &verify_fetched);
-        std::wstring expected(
-            text_buf.data() + token_start, token_length);
+        std::wstring expected;
+        expected.reserve(token_length + suggestion.length());
+        expected.assign(text_buf.data() + token_start, token_length);
         expected.append(suggestion);
         const bool span_is_right =
             SUCCEEDED(verify_hr) &&
@@ -1663,6 +1686,13 @@ HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, Resol
     std::array<wchar_t, kReconversionContextChars + 1> left_buf{};
     std::array<wchar_t, kReconversionContextChars + 1> right_buf{};
     std::array<wchar_t, kReconversionMaxSelectedChars + 1> selected_buf{};
+    std::wstring context;
+    const ErasedOnExit erase_copies([&] {
+        SecureEraseBuffer(left_buf.data(), left_buf.size());
+        SecureEraseBuffer(right_buf.data(), right_buf.size());
+        SecureEraseBuffer(selected_buf.data(), selected_buf.size());
+        SecureEraseString(context);
+    });
     ULONG left_fetched = 0;
     ULONG right_fetched = 0;
     ULONG selected_fetched = 0;
@@ -1692,9 +1722,14 @@ HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, Resol
         left_moved, left_fetched, selected_fetched, right_fetched);
     target->host_reported_no_text =
         left_fetched == 0 && selected_fetched == 0 && right_fetched == 0;
+    target->host_described_text = !target->host_reported_no_text;
     if (selected_fetched > kReconversionMaxSelectedChars) return S_FALSE;
 
-    std::wstring context(left_buf.data(), left_fetched);
+    // Sized once: an append that outgrew the buffer would free the old one
+    // with the left context still in it.
+    context.reserve(static_cast<size_t>(left_fetched) + selected_fetched +
+                    right_fetched);
+    context.append(left_buf.data(), left_fetched);
     const size_t selection_start = context.length();
     context.append(selected_buf.data(), selected_fetched);
     const size_t selection_end = context.length();
@@ -1709,14 +1744,12 @@ HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, Resol
     if (!span) {
         logger::Log(logger::Level::Debug,
                     L"Reconvert target: no word span around the caret");
-        SecureEraseString(context);
         return S_FALSE;
     }
 
     ComPtr<ITfRange> word_range;
     hr = source_range->Clone(word_range.GetAddressOf());
     if (FAILED(hr)) {
-        SecureEraseString(context);
         return hr;
     }
     word_range->Collapse(ec, TF_ANCHOR_START);
@@ -1729,7 +1762,6 @@ HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, Resol
             logger::Level::Debug,
             L"Reconvert target: word ShiftStart hr=0x%08X shifted=%d wanted=%d",
             hr, shifted, start_delta);
-        SecureEraseString(context);
         return FAILED(hr) ? hr : S_FALSE;
     }
     hr = word_range->ShiftEnd(ec, end_delta, &shifted, nullptr);
@@ -1738,14 +1770,12 @@ HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, Resol
             logger::Level::Debug,
             L"Reconvert target: word ShiftEnd hr=0x%08X shifted=%d wanted=%d",
             hr, shifted, end_delta);
-        SecureEraseString(context);
         return FAILED(hr) ? hr : S_FALSE;
     }
 
     target->range = std::move(word_range);
-    target->word.assign(context.substr(span->start, span->end - span->start));
+    target->word.assign(context, span->start, span->end - span->start);
     target->span = *span;
-    SecureEraseString(context);
     return S_OK;
 }
 
@@ -3325,7 +3355,8 @@ public:
             // verdict costs no extra edit session. It is recorded even when the
             // probe fails to find a word, because "the host described nothing"
             // is exactly the case being watched for.
-            ime_->NoteHostTextStoreProbe(target.host_reported_no_text);
+            ime_->NoteHostTextStoreProbe(
+                target.host_reported_no_text, target.host_described_text);
             if (hr == S_OK) {
                 const core::InputMethod method = ime_->GetEngine().GetInputMethod();
                 if (!core::ShouldAttemptTypedReconversion(target.span, ch_, method)) {
@@ -4554,16 +4585,19 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         // UI Automation last, and only once the host has been measured as
         // describing no text at all. That probe is what TryReconversion just
         // did, so the answer is a keystroke old at most. Gating on the
-        // measurement rather than on a list of program names keeps the cost at
-        // zero everywhere it would not help, and reaches the next host with a
-        // stub store without waiting for a build.
+        // measurement rather than on a list of program names reaches the next
+        // host with a stub store without waiting for a build. A store that
+        // describes nothing is also what an empty field looks like, so a host
+        // whose store has described text even once is taken at its word and
+        // never asked again (UiaReconversionMayHelp): otherwise every chat box
+        // in Chrome paid for a UI Automation read after each message sent.
         // None of them right behind a Space or a full stop the host is still
         // typing: the key then starts a word of its own.
         decision.eat = !HostBoundaryStillInFlight(pic) &&
                        (TryReconversion(pic, decision.ch, false) ||
                         TryScintillaReconversion(decision.ch, false) ||
-                        (host_store_probe_saw_no_text_ &&
-                         TryUiaReconversion(decision.ch, false)));
+                        (UiaReconversionMayHelp() &&
+                         TryUiaReconversion(pic, decision.ch, false)));
         if (!decision.eat) {
             if (DigitGoesStraightToApp(pic, decision.ch)) {
                 decision.action = KeyAction::PassThrough;
@@ -5161,8 +5195,8 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
         if (!HostBoundaryStillInFlight(pic) &&
             (TryReconversion(pic, decision.ch, true) ||
              TryScintillaReconversion(decision.ch, true) ||
-             (host_store_probe_saw_no_text_ &&
-              TryUiaReconversion(decision.ch, true)))) {
+             (UiaReconversionMayHelp() &&
+              TryUiaReconversion(pic, decision.ch, true)))) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -5532,7 +5566,10 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
 
 STDMETHODIMP VietnameseIME::OnTestKeyUp([[maybe_unused]] ITfContext* pic, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
-    CheckAndReloadConfig();
+    // Settings are reloaded only for a key the user pressed, below: a key-up
+    // Neokey sent itself arrives in the middle of a rewrite, and a reload then
+    // clears the replay and undo state that rewrite is still using. Key-down
+    // reloads after the same filter.
     const ULONG_PTR extra_info = static_cast<ULONG_PTR>(::GetMessageExtraInfo());
     const bool lost_marker_selection_key =
         telegram_synthetic_selection_suppression_.ShouldPassThrough(
@@ -5553,13 +5590,14 @@ STDMETHODIMP VietnameseIME::OnTestKeyUp([[maybe_unused]] ITfContext* pic, [[mayb
         *pfEaten = FALSE;
         return S_OK;
     }
+    CheckAndReloadConfig();
     *pfEaten = ShouldClaimHotkeyTestEvent(wParam, false) ? TRUE : FALSE;
     return S_OK;
 }
 
 STDMETHODIMP VietnameseIME::OnKeyUp([[maybe_unused]] ITfContext* pic, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
-    CheckAndReloadConfig();
+    // Reloaded after the filter, as in OnTestKeyUp.
     const ULONG_PTR extra_info = static_cast<ULONG_PTR>(::GetMessageExtraInfo());
     const bool lost_marker_selection_key =
         telegram_synthetic_selection_suppression_.ShouldPassThrough(
@@ -5580,6 +5618,7 @@ STDMETHODIMP VietnameseIME::OnKeyUp([[maybe_unused]] ITfContext* pic, [[maybe_un
         *pfEaten = FALSE;
         return S_OK;
     }
+    CheckAndReloadConfig();
     BOOL hotkeyEaten = FALSE;
     DispatchHotkeyEvent(wParam, lParam, false, &hotkeyEaten);
     *pfEaten = hotkeyEaten;
@@ -9427,9 +9466,13 @@ bool VietnameseIME::IsExplorerWin32EditFocused() const {
     return HostTextStoreContradictsControl();
 }
 
-void VietnameseIME::NoteHostTextStoreProbe(bool host_reported_no_text) {
+void VietnameseIME::NoteHostTextStoreProbe(
+    bool host_reported_no_text, bool host_described_text) {
     host_store_probe_hwnd_ = GetBestFocusWindow();
     host_store_probe_saw_no_text_ = host_reported_no_text;
+    if (host_described_text) {
+        host_store_has_described_text_ = true;
+    }
 }
 
 // True when the host's text store disagrees with the control it is supposed to
@@ -9555,8 +9598,6 @@ VietnameseIME::ExplorerFocusKind VietnameseIME::GetExplorerFocusKind(ITfContext*
     }
     const bool win32_edit = IsExplorerWin32EditFocused();
     const bool native_surface = false; // Checked above and is false
-    const bool input_scope = ExplorerContextHasTextInputScope(pic);
-    const bool has_caret = ExplorerFocusedThreadHasCaret();
     ExplorerFocusKind kind = ExplorerFocusKind::NativeSurface;
 
     if (win32_edit) {
@@ -9567,9 +9608,13 @@ VietnameseIME::ExplorerFocusKind VietnameseIME::GetExplorerFocusKind(ITfContext*
 
     // Everything from here is gathered for the log line alone, on every key in
     // Explorer.
+    // The input scope is an edit session of its own and the caret a thread
+    // query, so they wait here too: neither decides the kind.
     if (!logger::IsEnabled()) {
         return kind;
     }
+    const bool input_scope = ExplorerContextHasTextInputScope(pic);
+    const bool has_caret = ExplorerFocusedThreadHasCaret();
     GUITHREADINFO info{};
     const bool has_gui_info = GetForegroundGuiThreadInfo(&info);
     HWND focus = GetBestFocusWindow();
@@ -10867,27 +10912,40 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
         return false;
     }
 
+    // The window, its decoding, the edit and its encoding are all the user's
+    // text; whichever return leaves, none of them is freed with it inside.
+    // Each is built where it is declared, so none is a moved-from copy.
     std::string bytes;
+    const ErasedOnExit erase_bytes([&] { SecureEraseStringUtf8(bytes); });
     bytes.reserve(static_cast<size_t>(window_end - window_start));
     for (LRESULT at = window_start; at < window_end; ++at) {
         bytes.push_back(static_cast<char>(
             ::SendMessageW(hwnd, SCI_GETCHARAT, static_cast<WPARAM>(at), 0)));
     }
 
-    const auto window = scintilla::DecodeUtf8(bytes);
+    std::optional<std::wstring> window = scintilla::DecodeUtf8(bytes);
+    const ErasedOnExit erase_window([&] {
+        if (window) {
+            SecureEraseString(*window);
+        }
+    });
     const auto selection_start_chars = scintilla::Utf16LengthOfPrefix(
         bytes, static_cast<size_t>(sel_start - window_start));
     const auto selection_end_chars = scintilla::Utf16LengthOfPrefix(
         bytes, static_cast<size_t>(sel_end - window_start));
     if (!window.has_value() || !selection_start_chars.has_value() ||
         !selection_end_chars.has_value()) {
-        SecureZeroMemory(bytes.data(), bytes.size());
         return false;
     }
 
     std::optional<core::ReconversionEdit> edit = core::BuildReconversionEdit(
         *window, *selection_start_chars, *selection_end_chars, ch,
         engine_.GetInputMethod(), window_start > 0, window_end < doc_length);
+    const ErasedOnExit erase_edit([&] {
+        if (edit) {
+            SecureEraseString(edit->replacement);
+        }
+    });
 
     logger::LogFormat(logger::Level::Debug,
                       L"Scintilla reconversion apply=%s doc_bytes=%lld window_bytes=%zu window_chars=%zu valid=%s",
@@ -10895,7 +10953,6 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
                       static_cast<long long>(doc_length), bytes.size(),
                       window->length(), edit ? L"TRUE" : L"FALSE");
     if (!edit) {
-        SecureZeroMemory(bytes.data(), bytes.size());
         return false;
     }
 
@@ -10906,15 +10963,19 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
             scintilla::Utf8ByteLengthOfPrefix(*window, edit->start);
         const auto end_bytes =
             scintilla::Utf8ByteLengthOfPrefix(*window, edit->end);
-        const auto replacement_bytes = scintilla::EncodeUtf8(edit->replacement);
+        std::optional<std::string> replacement_bytes =
+            scintilla::EncodeUtf8(edit->replacement);
+        const ErasedOnExit erase_replacement([&] {
+            if (replacement_bytes) {
+                SecureEraseStringUtf8(*replacement_bytes);
+            }
+        });
         const auto caret_start_bytes = scintilla::Utf8ByteLengthOfPrefix(
             edit->replacement, edit->selection_start);
         const auto caret_end_bytes = scintilla::Utf8ByteLengthOfPrefix(
             edit->replacement, edit->selection_end);
         if (!start_bytes || !end_bytes || !replacement_bytes ||
             !caret_start_bytes || !caret_end_bytes) {
-            SecureZeroMemory(bytes.data(), bytes.size());
-            SecureEraseString(edit->replacement);
             return false;
         }
 
@@ -10932,9 +10993,6 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
                                 static_cast<LRESULT>(*caret_end_bytes)));
         ResetDirectInlineState();
     }
-
-    SecureZeroMemory(bytes.data(), bytes.size());
-    SecureEraseString(edit->replacement);
     return true;
 }
 
@@ -10951,56 +11009,89 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
 // and nothing else, so an edit whose span runs past it is declined rather than
 // half-applied - the key then goes in as a letter, which is what happened
 // before any of this existed.
-bool VietnameseIME::TryUiaReconversion(wchar_t ch, bool apply) {
+bool VietnameseIME::UiaReconversionMayHelp() const noexcept {
+    return host_store_probe_saw_no_text_ && !host_store_has_described_text_;
+}
+
+bool VietnameseIME::TryUiaReconversion(ITfContext* pic, wchar_t ch, bool apply) {
     if (ch == 0 || IsSecureInputContext()) {
         return false;
     }
 
+    // The test sink asked UI Automation for this very key a moment ago and it
+    // had nothing to give - an empty field, most of the time, since that is
+    // what a working store's "no text" means too. The act that follows takes
+    // that answer instead of making the same dozen COM calls again.
+    const ULONGLONG now = ::GetTickCount64();
+    if (apply) {
+        const std::optional<ReconversionProbeMemo> memo =
+            std::exchange(uia_probe_found_nothing_, std::nullopt);
+        if (memo && memo->context == pic && memo->ch == ch &&
+            now - memo->tick <= kReconversionProbeMemoMs) {
+            return false;
+        }
+    } else {
+        uia_probe_found_nothing_.reset();
+    }
+    const auto found_nothing = [&] {
+        if (!apply) {
+            uia_probe_found_nothing_ = ReconversionProbeMemo{pic, ch, now};
+        }
+        return false;
+    };
+
     constexpr size_t kUiaReconversionMaxChars = 2048;
-    const auto focused = uia::ReadFocusedText(kUiaReconversionMaxChars);
-    if (!focused.has_value() || focused->text.empty()) {
+    uia::FocusedText focused;
+    const bool answered =
+        uia::ReadFocusedText(kUiaReconversionMaxChars, &focused);
+    if (!answered || focused.text.empty()) {
         // Reported rather than passed over in silence: "the channel answered
         // nothing" and "the channel was never asked" look identical in a log
         // otherwise, and they call for opposite investigations.
         logger::LogFormat(
             logger::Level::Debug,
             L"UIA reconversion read failed: answered=%s chars=%zu",
-            focused.has_value() ? L"TRUE" : L"FALSE",
-            focused.has_value() ? focused->text.length() : 0u);
-        return false;
+            answered ? L"TRUE" : L"FALSE", focused.text.length());
+        return found_nothing();
     }
 
     std::optional<core::ReconversionEdit> edit = core::BuildReconversionEdit(
-        focused->text, focused->selection_start, focused->selection_end, ch,
+        focused.text, focused.selection_start, focused.selection_end, ch,
         engine_.GetInputMethod());
+    std::wstring rewritten;
+    const ErasedOnExit erase_copies([&] {
+        if (edit) {
+            SecureEraseString(edit->replacement);
+        }
+        SecureEraseString(rewritten);
+    });
 
     const bool reaches_backwards_only =
-        edit.has_value() && edit->end <= focused->selection_end &&
+        edit.has_value() && edit->end <= focused.selection_end &&
         edit->start <= edit->end;
     logger::LogFormat(
         logger::Level::Debug,
         L"UIA reconversion apply=%s chars=%zu caret=%zu..%zu valid=%s backwards=%s",
-        apply ? L"TRUE" : L"FALSE", focused->text.length(),
-        focused->selection_start, focused->selection_end,
+        apply ? L"TRUE" : L"FALSE", focused.text.length(),
+        focused.selection_start, focused.selection_end,
         edit ? L"TRUE" : L"FALSE", reaches_backwards_only ? L"TRUE" : L"FALSE");
     if (!edit || !reaches_backwards_only) {
-        return false;
+        return found_nothing();
     }
 
     if (apply) {
         // Everything from the start of the edit up to the caret comes out, and
         // the replacement goes back with whatever sat between the edit and the
-        // caret restored after it.
-        const size_t erase_count = focused->selection_end - edit->start;
-        std::wstring rewritten = edit->replacement;
-        rewritten.append(focused->text.substr(
-            edit->end, focused->selection_end - edit->end));
+        // caret restored after it. Sized once, so no growth leaves a freed
+        // copy of the word behind.
+        const size_t erase_count = focused.selection_end - edit->start;
+        const size_t kept_count = focused.selection_end - edit->end;
+        rewritten.reserve(edit->replacement.length() + kept_count);
+        rewritten.assign(edit->replacement);
+        rewritten.append(focused.text, edit->end, kept_count);
         SendSyntheticEditBatch(erase_count, rewritten);
-        SecureEraseString(rewritten);
         ResetDirectInlineState();
     }
-
-    SecureEraseString(edit->replacement);
     return true;
 }
 
@@ -14190,6 +14281,17 @@ bool VietnameseIME::CaptureTsfShorthandSelection(
     return pending_shorthand_selection_.has_value();
 }
 
+// The selection a {{SELECTION}} rule takes when TSF could not give one, read
+// from the control the key is going to - the focused window first, then the
+// window of the context the key arrived in - and from nothing else.
+//
+// It used to look at every visible window under the root as well, and take the
+// one Edit with a selection. In a dialog that picked the wrong field: tabbing
+// through a form leaves each Edit fully selected, an Edit keeps its selection
+// after it loses focus, and the user clicking into the next field with only a
+// caret got the previous field's text typed into it. A selection the user made
+// in the field they are typing in was refused whenever any other field still
+// had one.
 bool VietnameseIME::CaptureFocusedWin32ShorthandSelection(
     ITfContext* pic, wchar_t first_char) {
     if (pending_shorthand_selection_) {
@@ -14200,124 +14302,86 @@ bool VietnameseIME::CaptureFocusedWin32ShorthandSelection(
         return false;
     }
 
-    std::vector<HWND> candidates;
-    candidates.reserve(32);
-    const auto add_candidate = [&candidates](HWND hwnd) {
-        if (!hwnd || candidates.size() >= 128 ||
-            std::find(candidates.begin(), candidates.end(), hwnd) !=
-                candidates.end()) {
-            return;
-        }
-        DWORD process_id = 0;
-        ::GetWindowThreadProcessId(hwnd, &process_id);
-        if (process_id == ::GetCurrentProcessId()) {
-            candidates.push_back(hwnd);
-        }
-    };
-
     const HWND focus_hwnd = GetBestFocusWindow();
     const HWND context_hwnd = GetContextViewWindow(pic);
-    add_candidate(focus_hwnd);
-    add_candidate(context_hwnd);
-
-    HWND root_hwnd = focus_hwnd
-        ? ::GetAncestor(focus_hwnd, GA_ROOT)
-        : nullptr;
-    if (!root_hwnd && context_hwnd) {
-        root_hwnd = ::GetAncestor(context_hwnd, GA_ROOT);
-    }
-    if (!root_hwnd) {
-        root_hwnd = ::GetForegroundWindow();
-    }
-    add_candidate(root_hwnd);
-
-    struct ChildCollector {
-        DWORD process_id;
-        std::vector<HWND>* candidates;
-    } collector{::GetCurrentProcessId(), &candidates};
-    if (root_hwnd) {
-        ::EnumChildWindows(
-            root_hwnd,
-            [](HWND child, LPARAM parameter) -> BOOL {
-                auto* state =
-                    reinterpret_cast<ChildCollector*>(parameter);
-                if (!state || !state->candidates ||
-                    state->candidates->size() >= 128) {
-                    return FALSE;
-                }
-                DWORD process_id = 0;
-                ::GetWindowThreadProcessId(child, &process_id);
-                if (process_id == state->process_id &&
-                    ::IsWindowVisible(child) &&
-                    std::find(
-                        state->candidates->begin(),
-                        state->candidates->end(), child) ==
-                        state->candidates->end()) {
-                    state->candidates->push_back(child);
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&collector));
-    }
-
-    struct NativeSelection {
-        HWND hwnd = nullptr;
-        DWORD start = 0;
-        DWORD end = 0;
-    };
-    std::optional<NativeSelection> selected_control;
+    const HWND candidates[] = {
+        focus_hwnd, context_hwnd != focus_hwnd ? context_hwnd : nullptr};
     for (const HWND hwnd : candidates) {
-        if (!::IsWindowVisible(hwnd)) {
+        if (!hwnd) {
             continue;
         }
-
-        DWORD process_id = 0;
-        ::GetWindowThreadProcessId(hwnd, &process_id);
-        if (process_id != ::GetCurrentProcessId()) {
-            continue;
-        }
-
-        const std::wstring class_name = GetClassNameOrEmpty(hwnd);
-        const bool is_edit = _wcsicmp(class_name.c_str(), L"Edit") == 0;
-        const bool is_rich_edit =
-            class_name.size() >= 8 &&
-            _wcsnicmp(class_name.c_str(), L"RichEdit", 8) == 0;
-        if (!is_edit && !is_rich_edit) {
-            continue;
-        }
-        if ((::GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD) != 0) {
-            continue;
-        }
-
         DWORD selection_start = 0;
         DWORD selection_end = 0;
-        DWORD_PTR message_result = 0;
-        if (::SendMessageTimeoutW(
-                hwnd, EM_GETSEL,
-                reinterpret_cast<WPARAM>(&selection_start),
-                reinterpret_cast<LPARAM>(&selection_end),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK, 50,
-                &message_result) == 0) {
+        if (!ReadNonPasswordEditSelection(hwnd, &selection_start,
+                                          &selection_end)) {
             continue;
         }
-        if (selection_start == selection_end) {
-            continue;
-        }
-        if (selected_control) {
-            return false;
-        }
-        selected_control = NativeSelection{
-            hwnd, selection_start, selection_end};
+        CaptureWin32ShorthandSelection(
+            hwnd, static_cast<size_t>(selection_start),
+            static_cast<size_t>(selection_end), first_char);
+        return pending_shorthand_selection_.has_value();
     }
+    return false;
+}
 
-    if (!selected_control) {
+// The selection of an Edit or RichEdit control in this process, when it has a
+// non-empty one and is not a password field. The password test is the one
+// IsSecureInputContext makes of the focused control - the style, and the
+// password character, which a control can have without the style - applied to
+// this window, since it need not be the focused one.
+bool VietnameseIME::ReadNonPasswordEditSelection(
+    HWND hwnd, DWORD* selection_start, DWORD* selection_end) const {
+    if (!hwnd || !selection_start || !selection_end ||
+        !::IsWindowVisible(hwnd)) {
         return false;
     }
-    CaptureWin32ShorthandSelection(
-        selected_control->hwnd,
-        static_cast<size_t>(selected_control->start),
-        static_cast<size_t>(selected_control->end), first_char);
-    return pending_shorthand_selection_.has_value();
+    DWORD process_id = 0;
+    ::GetWindowThreadProcessId(hwnd, &process_id);
+    if (process_id != ::GetCurrentProcessId()) {
+        return false;
+    }
+
+    const std::wstring class_name = GetClassNameOrEmpty(hwnd);
+    const bool is_edit = _wcsicmp(class_name.c_str(), L"Edit") == 0;
+    const bool is_rich_edit =
+        class_name.size() >= 8 &&
+        _wcsnicmp(class_name.c_str(), L"RichEdit", 8) == 0;
+    if (!is_edit && !is_rich_edit) {
+        return false;
+    }
+
+    password_context::SecureInputDecisionInput input{};
+    input.has_window = true;
+    input.class_name_available = true;
+    // Every Edit and RichEdit answers the password-character question, the
+    // RichEdit classes not on the policy's list included.
+    input.password_message_control = true;
+    input.password_style =
+        (::GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD) != 0;
+    DWORD_PTR password_character = 0;
+    input.password_query_succeeded =
+        ::SendMessageTimeoutW(
+            hwnd, EM_GETPASSWORDCHAR, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &password_character) != 0;
+    input.password_character =
+        static_cast<unsigned long long>(password_character);
+    if (password_context::IsSecureInputContext(input)) {
+        return false;
+    }
+
+    DWORD start = 0;
+    DWORD end = 0;
+    DWORD_PTR message_result = 0;
+    if (::SendMessageTimeoutW(
+            hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+            reinterpret_cast<LPARAM>(&end), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50,
+            &message_result) == 0 ||
+        start == end) {
+        return false;
+    }
+    *selection_start = start;
+    *selection_end = end;
+    return true;
 }
 
 void VietnameseIME::CaptureWin32ShorthandSelection(

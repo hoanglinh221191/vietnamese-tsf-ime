@@ -17,8 +17,10 @@
 //
 // UI Automation is COM and far slower than a window message, and calling it
 // from the host's own UI thread can re-enter the message loop. Both are why the
-// caller asks for this only when a tone key arrives with no composition in
-// flight and the host has already been measured as handing back nothing.
+// caller asks for this only for a key that starts a word, with no composition
+// in flight, in a host whose text store has just handed back nothing and has
+// never handed back text (VietnameseIME::UiaReconversionMayHelp) - and once per
+// key, not once per sink.
 
 #include <windows.h>
 #include <uiautomation.h>
@@ -40,10 +42,22 @@ inline const IID kIUIAutomationTextPattern = {
     0x32eba289, 0x3583, 0x42c9,
     {0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a}};
 
+// What the user is typing, so it is zeroed where it was read and never copied
+// or moved anywhere: a moved string leaves its letters behind in the one it
+// came from.
 struct FocusedText {
     std::wstring text;
     size_t selection_start = 0;
     size_t selection_end = 0;
+
+    FocusedText() = default;
+    FocusedText(const FocusedText&) = delete;
+    FocusedText& operator=(const FocusedText&) = delete;
+    ~FocusedText() {
+        if (!text.empty()) {
+            ::SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+        }
+    }
 };
 
 namespace detail {
@@ -58,10 +72,15 @@ struct Released {
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
 
+// Zeroed before it is freed: the document and its prefixes are the user's
+// text, and a freed BSTR can sit in OLE's string cache for the next caller.
 struct FreedString {
     BSTR value = nullptr;
     ~FreedString() {
-        if (value) ::SysFreeString(value);
+        if (value) {
+            ::SecureZeroMemory(value, ::SysStringByteLen(value));
+            ::SysFreeString(value);
+        }
     }
 };
 
@@ -130,51 +149,43 @@ inline void ReleaseThreadAutomation() noexcept {
     cache.attempted = false;
 }
 
-// The focused control's text and where the caret is in it. Nothing when the
-// control does not answer UI Automation, when it answers with more text than
-// the caller asked for, or when any step of the walk fails - all of which mean
-// the same thing to the caller: leave the document alone.
-inline std::optional<FocusedText> ReadFocusedText(size_t max_chars) {
+// The focused control's text and where the caret is in it, written into `out`.
+// False when the control does not answer UI Automation, when it answers with
+// more text than the caller asked for, or when any step of the walk fails - all
+// of which mean the same thing to the caller: leave the document alone. An
+// empty control answers with true and no text, and does so without the two
+// prefix reads the caret position would otherwise cost.
+inline bool ReadFocusedText(size_t max_chars, FocusedText* out) {
+    if (!out) {
+        return false;
+    }
     IUIAutomation* automation = detail::ThreadAutomation();
     if (!automation) {
-        return std::nullopt;
+        return false;
     }
 
     detail::Released<IUIAutomationElement> element;
     if (FAILED(automation->GetFocusedElement(&element.ptr)) || !element) {
-        return std::nullopt;
+        return false;
     }
 
     detail::Released<IUnknown> pattern_unknown;
     if (FAILED(element->GetCurrentPattern(UIA_TextPatternId,
                                           &pattern_unknown.ptr)) ||
         !pattern_unknown) {
-        return std::nullopt;
+        return false;
     }
     detail::Released<IUIAutomationTextPattern> pattern;
     if (FAILED(pattern_unknown->QueryInterface(
             kIUIAutomationTextPattern,
             reinterpret_cast<void**>(&pattern.ptr))) ||
         !pattern) {
-        return std::nullopt;
+        return false;
     }
 
     detail::Released<IUIAutomationTextRange> document;
     if (FAILED(pattern->get_DocumentRange(&document.ptr)) || !document) {
-        return std::nullopt;
-    }
-
-    detail::Released<IUIAutomationTextRangeArray> selection;
-    if (FAILED(pattern->GetSelection(&selection.ptr)) || !selection) {
-        return std::nullopt;
-    }
-    int range_count = 0;
-    if (FAILED(selection->get_Length(&range_count)) || range_count < 1) {
-        return std::nullopt;
-    }
-    detail::Released<IUIAutomationTextRange> caret;
-    if (FAILED(selection->GetElement(0, &caret.ptr)) || !caret) {
-        return std::nullopt;
+        return false;
     }
 
     // Bounded before it is read, not after: a document the size of a chat log
@@ -182,11 +193,27 @@ inline std::optional<FocusedText> ReadFocusedText(size_t max_chars) {
     detail::FreedString content;
     if (FAILED(document->GetText(static_cast<int>(max_chars) + 1,
                                  &content.value))) {
-        return std::nullopt;
+        return false;
     }
     const size_t length = ::SysStringLen(content.value);
     if (length > max_chars) {
-        return std::nullopt;
+        return false;
+    }
+    if (length == 0) {
+        return true;
+    }
+
+    detail::Released<IUIAutomationTextRangeArray> selection;
+    if (FAILED(pattern->GetSelection(&selection.ptr)) || !selection) {
+        return false;
+    }
+    int range_count = 0;
+    if (FAILED(selection->get_Length(&range_count)) || range_count < 1) {
+        return false;
+    }
+    detail::Released<IUIAutomationTextRange> caret;
+    if (FAILED(selection->GetElement(0, &caret.ptr)) || !caret) {
+        return false;
     }
 
     const auto start = detail::EndpointOffset(
@@ -195,14 +222,18 @@ inline std::optional<FocusedText> ReadFocusedText(size_t max_chars) {
         document.ptr, caret.ptr, TextPatternRangeEndpoint_End);
     if (!start.has_value() || !end.has_value() || *start > *end ||
         *end > length) {
-        return std::nullopt;
+        return false;
     }
 
-    FocusedText result;
-    result.text.assign(content.value ? content.value : L"", length);
-    result.selection_start = *start;
-    result.selection_end = *end;
-    return result;
+    if (!out->text.empty()) {
+        ::SecureZeroMemory(out->text.data(),
+                           out->text.size() * sizeof(wchar_t));
+        out->text.clear();
+    }
+    out->text.assign(content.value, length);
+    out->selection_start = *start;
+    out->selection_end = *end;
+    return true;
 }
 
 // The focused element's class name - for Chromium's own controls, the name of

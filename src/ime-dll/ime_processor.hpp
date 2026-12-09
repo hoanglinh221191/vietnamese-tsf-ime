@@ -523,6 +523,8 @@ private:
         ULONGLONG tick = 0;
     };
     std::optional<ReconversionProbeMemo> reconversion_probe_found_nothing_;
+    // The same for UI Automation's read (TryUiaReconversion).
+    std::optional<ReconversionProbeMemo> uia_probe_found_nothing_;
     static constexpr ULONGLONG kReconversionProbeMemoMs = 50;
     bool IsKeyFiltered(WPARAM wParam, LPARAM lParam) const noexcept;
     bool IsCurrentAppBlocked(ITfContext* pic = nullptr) const;
@@ -592,10 +594,16 @@ private:
     // host whose text store describes the control from one whose store is a
     // stub. Keyed by window: the verdict from one control says nothing about
     // the next, and a stale yes would divert a healthy field to direct writes.
-    void NoteHostTextStoreProbe(bool host_reported_no_text);
+    void NoteHostTextStoreProbe(bool host_reported_no_text,
+                                bool host_described_text);
     bool HostTextStoreContradictsControl() const;
     HWND host_store_probe_hwnd_ = nullptr;
     bool host_store_probe_saw_no_text_ = false;
+    // Some probe on this thread has read text through the host's store, so its
+    // store is a real one and "no text" from it means an empty field. Never
+    // cleared: the service lives in one process, and a stub store (Telegram's)
+    // never describes text at all.
+    bool host_store_has_described_text_ = false;
     bool IsExplorerNativeSurfaceFocused(ITfContext* pic) const;
     // The user-listed counterpart of IsExplorerNativeSurfaceWindow, so a file
     // manager with its own list control needs a settings line rather than a
@@ -624,7 +632,11 @@ private:
     bool ProcessExplorerEditBackspace();
     bool TryExplorerEditReconversion(wchar_t ch, bool apply);
     bool TryScintillaReconversion(wchar_t ch, bool apply);
-    bool TryUiaReconversion(wchar_t ch, bool apply);
+    // UI Automation is asked only for a host whose store described nothing
+    // around the caret this time and has never described text: an empty field
+    // in a working store looks the same, and is far more common.
+    bool UiaReconversionMayHelp() const noexcept;
+    bool TryUiaReconversion(ITfContext* pic, wchar_t ch, bool apply);
     std::wstring GetFocusedProcessName() const;
     wchar_t TranslateKey(WPARAM wParam, LPARAM lParam) const;
     // Whether the numeric keypad carries VNI tones. Off by default; see
@@ -1393,6 +1405,8 @@ private:
         wchar_t first_char);
     [[nodiscard]] bool CaptureFocusedWin32ShorthandSelection(
         ITfContext* pic, wchar_t first_char);
+    bool ReadNonPasswordEditSelection(
+        HWND hwnd, DWORD* selection_start, DWORD* selection_end) const;
     void CaptureWin32ShorthandSelection(
         HWND hwnd, size_t selection_start, size_t selection_end,
         wchar_t first_char);

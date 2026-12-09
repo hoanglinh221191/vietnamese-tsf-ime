@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace vn_ime::scintilla {
 
@@ -35,11 +36,15 @@ inline std::optional<std::wstring> DecodeUtf8(std::string_view bytes) {
     if (wide_length <= 0) {
         return std::nullopt;
     }
-    std::wstring text(static_cast<size_t>(wide_length), L'\0');
+    // Built inside the value returned, so no moved-from copy of the text is
+    // left behind on the way out.
+    std::optional<std::wstring> text(
+        std::in_place, static_cast<size_t>(wide_length), L'\0');
     if (::MultiByteToWideChar(
             CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
-            static_cast<int>(bytes.size()), text.data(),
+            static_cast<int>(bytes.size()), text->data(),
             wide_length) != wide_length) {
+        SecureZeroMemory(text->data(), text->size() * sizeof(wchar_t));
         return std::nullopt;
     }
     return text;
@@ -60,11 +65,13 @@ inline std::optional<std::string> EncodeUtf8(std::wstring_view text) {
     if (byte_length <= 0) {
         return std::nullopt;
     }
-    std::string bytes(static_cast<size_t>(byte_length), '\0');
+    std::optional<std::string> bytes(
+        std::in_place, static_cast<size_t>(byte_length), '\0');
     if (::WideCharToMultiByte(
             CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
-            static_cast<int>(text.size()), bytes.data(), byte_length, nullptr,
+            static_cast<int>(text.size()), bytes->data(), byte_length, nullptr,
             nullptr) != byte_length) {
+        SecureZeroMemory(bytes->data(), bytes->size());
         return std::nullopt;
     }
     return bytes;
@@ -78,11 +85,21 @@ inline std::optional<size_t> Utf8ByteLengthOfPrefix(
     if (char_count > text.size()) {
         return std::nullopt;
     }
-    const auto encoded = EncodeUtf8(text.substr(0, char_count));
-    if (!encoded.has_value()) {
+    if (char_count == 0) {
+        return size_t{0};
+    }
+    if (char_count > static_cast<size_t>(INT_MAX)) {
         return std::nullopt;
     }
-    return encoded->size();
+    // Measured without being written out: only the length is wanted, and an
+    // encoded copy of the text would be one more buffer to zero.
+    const int byte_length = ::WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+        static_cast<int>(char_count), nullptr, 0, nullptr, nullptr);
+    if (byte_length <= 0) {
+        return std::nullopt;
+    }
+    return static_cast<size_t>(byte_length);
 }
 
 // The reverse, for turning Scintilla's caret position into an index the rules
@@ -93,11 +110,20 @@ inline std::optional<size_t> Utf16LengthOfPrefix(
     if (byte_count > bytes.size()) {
         return std::nullopt;
     }
-    const auto decoded = DecodeUtf8(bytes.substr(0, byte_count));
-    if (!decoded.has_value()) {
+    if (byte_count == 0) {
+        return size_t{0};
+    }
+    if (byte_count > static_cast<size_t>(INT_MAX)) {
         return std::nullopt;
     }
-    return decoded->size();
+    // Measured without being decoded, for the same reason as above.
+    const int wide_length = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+        static_cast<int>(byte_count), nullptr, 0);
+    if (wide_length <= 0) {
+        return std::nullopt;
+    }
+    return static_cast<size_t>(wide_length);
 }
 
 } // namespace vn_ime::scintilla

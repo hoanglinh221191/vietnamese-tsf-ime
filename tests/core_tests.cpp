@@ -2760,6 +2760,19 @@ void test_scintilla_utf8_offsets() {
                 "each character advances the byte offset by its own width");
     assert_true(!Utf8ByteLengthOfPrefix(duoc, 5).has_value(),
                 "asking past the end of the text is refused");
+    // A character outside the BMP is two UTF-16 units and four bytes; a count
+    // that falls between its two halves names no position at all.
+    const std::wstring with_emoji = L"a\U0001F600b";
+    assert_true(Utf8ByteLengthOfPrefix(with_emoji, 1) == 1u &&
+                    !Utf8ByteLengthOfPrefix(with_emoji, 2).has_value() &&
+                    Utf8ByteLengthOfPrefix(with_emoji, 3) == 5u &&
+                    Utf8ByteLengthOfPrefix(with_emoji, 4) == 6u,
+                "half of a surrogate pair yields nothing; the whole pair is 4 bytes");
+    const auto emoji_bytes = EncodeUtf8(with_emoji);
+    assert_true(emoji_bytes.has_value() &&
+                    Utf16LengthOfPrefix(*emoji_bytes, 5) == 3u &&
+                    !Utf16LengthOfPrefix(*emoji_bytes, 3).has_value(),
+                "and four bytes come back as two units, never a part of them");
 
     // And back the other way.
     assert_true(Utf16LengthOfPrefix(*duoc_bytes, 0) == 0u &&

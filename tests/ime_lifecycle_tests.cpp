@@ -57,6 +57,15 @@ inline unsigned message_requests = 0;
 inline unsigned total_input_or_message_requests = 0;
 inline std::wstring process_name = L"chatgpt.exe";
 inline std::wstring window_class = L"LifecycleTestControl";
+inline LPARAM extra_info = 0;
+inline unsigned automation_requests = 0;
+// An Edit control's answers, for the windows the fixture pretends exist. Off,
+// every message fails, as it does for the made-up handles of a real call.
+inline bool window_visible = false;
+inline bool edit_answers = false;
+inline DWORD edit_selection_start = 0;
+inline DWORD edit_selection_end = 0;
+inline DWORD_PTR edit_password_char = 0;
 
 void Reset() {
     config = {};
@@ -71,6 +80,11 @@ void Reset() {
     restore_requests = save_requests = input_requests = message_requests = 0;
     process_name = L"chatgpt.exe";
     window_class = L"LifecycleTestControl";
+    extra_info = 0;
+    automation_requests = 0;
+    window_visible = edit_answers = false;
+    edit_selection_start = edit_selection_end = 0;
+    edit_password_char = 0;
 }
 
 // The executable creates no windows, so GetFocus on its own thread is null;
@@ -104,7 +118,7 @@ int WINAPI ToUnicodeEx(UINT key, UINT, const BYTE*, LPWSTR output, int size, UIN
     if (key == VK_OEM_7) { output[0] = L'"'; return 1; }
     return 0;
 }
-LPARAM WINAPI GetMessageExtraInfo() { return 0; }
+LPARAM WINAPI GetMessageExtraInfo() { return extra_info; }
 ULONGLONG WINAPI GetTickCount64() { return tick; }
 DWORD WINAPI GetModuleFileNameW(HMODULE, LPWSTR output, DWORD size) {
     const std::wstring path = L"C:\\NeokeyLifecycleTests\\" + process_name;
@@ -121,7 +135,24 @@ BOOL WINAPI UnhookWindowsHookEx(HHOOK) { return TRUE; }
 HANDLE WINAPI CreateEventW(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) { return nullptr; }
 HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD) { return nullptr; }
 HRESULT WINAPI CoCreateInstance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID* output) {
+    ++automation_requests;
     *output = nullptr; return E_NOINTERFACE;
+}
+BOOL WINAPI IsWindowVisible(HWND) { return window_visible ? TRUE : FALSE; }
+LRESULT WINAPI SendMessageTimeoutW(HWND, UINT message, WPARAM wparam, LPARAM lparam,
+                                   UINT, UINT, PDWORD_PTR result) {
+    if (!edit_answers) return 0;
+    if (message == EM_GETPASSWORDCHAR) {
+        if (result) *result = edit_password_char;
+        return 1;
+    }
+    if (message == EM_GETSEL) {
+        *reinterpret_cast<DWORD*>(wparam) = edit_selection_start;
+        *reinterpret_cast<DWORD*>(lparam) = edit_selection_end;
+        if (result) *result = 0;
+        return 1;
+    }
+    return 0;
 }
 UINT WINAPI SendInput(UINT, LPINPUT, int) { ++input_requests; ++total_input_or_message_requests; return 0; }
 BOOL WINAPI PostMessageW(HWND, UINT, WPARAM, LPARAM) { ++message_requests; ++total_input_or_message_requests; return FALSE; }
@@ -203,6 +234,8 @@ std::optional<ResolvedAppInputProfile> QueryInputProfileFromWindow(HWND, std::ws
 #define CreateEventW fixture::CreateEventW
 #define CreateThread fixture::CreateThread
 #define CoCreateInstance fixture::CoCreateInstance
+#define IsWindowVisible fixture::IsWindowVisible
+#define SendMessageTimeoutW fixture::SendMessageTimeoutW
 #define SendInput fixture::SendInput
 #define PostMessageW fixture::PostMessageW
 #define SetTimer fixture::SetTimer
@@ -235,6 +268,8 @@ std::optional<ResolvedAppInputProfile> QueryInputProfileFromWindow(HWND, std::ws
 #undef CreateEventW
 #undef CreateThread
 #undef CoCreateInstance
+#undef IsWindowVisible
+#undef SendMessageTimeoutW
 #undef SendInput
 #undef PostMessageW
 #undef SetTimer
@@ -1031,6 +1066,104 @@ void TestShortcutEndsDirectInlineWord() {
            "shortcut: Ctrl+Z ends the word");
 }
 
+// An empty field in a working store reads as "no text" as well, which is all a
+// stub store ever says. UI Automation is asked once per key rather than once
+// per sink, and no longer once the store has described text.
+void TestUiaReconversionOnEmptyFields() {
+    fixture::Reset();
+    Context field;
+    ImeOwner ime;
+    ime->OnPushContext(&field);
+    ime->input_scope_check_pending_ = false;
+    ime->is_password_field_ = false;
+    ime->NoteHostTextStoreProbe(true, false);
+    Expect(ime->UiaReconversionMayHelp(),
+           "UIA: a store that has never described text may be a stub");
+
+    const auto asks = [&](bool apply, wchar_t key = L's') {
+        vn_ime::uia::ReleaseThreadAutomation();
+        const unsigned before = fixture::automation_requests;
+        (void)ime->TryUiaReconversion(&field, key, apply);
+        return fixture::automation_requests - before;
+    };
+    Expect(asks(false) == 1 && ime->uia_probe_found_nothing_.has_value(),
+           "UIA: the test phase asks, and remembers it found nothing");
+    Expect(asks(true) == 0 && !ime->uia_probe_found_nothing_.has_value(),
+           "UIA: the act for the same key takes that answer");
+    Expect(asks(true) == 1, "UIA: with no answer to take, the act asks");
+    (void)asks(false);
+    fixture::tick += 1000;
+    Expect(asks(true) == 1, "UIA: an answer from long ago is not taken");
+    (void)asks(false);
+    Expect(asks(true, L'f') == 1, "UIA: nor one for another key");
+
+    ime->NoteHostTextStoreProbe(false, true);
+    ime->NoteHostTextStoreProbe(true, false);
+    Expect(!ime->UiaReconversionMayHelp(),
+           "UIA: a store that has described text is taken at its word");
+    vn_ime::uia::ReleaseThreadAutomation();
+}
+
+// {{SELECTION}} with no selection from TSF: only an Edit's own selection, and
+// never a password field's.
+void TestShorthandSelectionFromEdit() {
+    fixture::Reset();
+    ImeOwner ime;
+    fixture::window_class = L"Edit";
+    fixture::window_visible = true;
+    fixture::edit_answers = true;
+    fixture::edit_selection_start = 2;
+    fixture::edit_selection_end = 5;
+    const HWND field = reinterpret_cast<HWND>(1);
+    DWORD start = 0;
+    DWORD end = 0;
+    Expect(ime->ReadNonPasswordEditSelection(field, &start, &end) &&
+               start == 2 && end == 5,
+           "selection: an Edit's selection is read");
+    fixture::edit_password_char = L'*';
+    Expect(!ime->ReadNonPasswordEditSelection(field, &start, &end),
+           "selection: a password character makes it a password field");
+    fixture::edit_password_char = 0;
+    fixture::edit_answers = false;
+    Expect(!ime->ReadNonPasswordEditSelection(field, &start, &end),
+           "selection: a control that does not answer is treated as a password field");
+    fixture::edit_answers = true;
+    fixture::edit_selection_end = 2;
+    Expect(!ime->ReadNonPasswordEditSelection(field, &start, &end),
+           "selection: an empty selection gives nothing");
+    fixture::edit_selection_end = 5;
+    Expect(!ime->ReadNonPasswordEditSelection(reinterpret_cast<HWND>(2), &start, &end),
+           "selection: another process's window gives nothing");
+    fixture::window_visible = false;
+    Expect(!ime->ReadNonPasswordEditSelection(field, &start, &end),
+           "selection: a hidden window gives nothing");
+    fixture::window_visible = true;
+    fixture::window_class = L"LifecycleTestControl";
+    Expect(!ime->ReadNonPasswordEditSelection(field, &start, &end),
+           "selection: a control that is not an Edit gives nothing");
+}
+
+// A key-up Neokey sent itself, in the middle of a rewrite, does not reload the
+// settings under it; the user's own key-up does.
+void TestInjectedKeyUpKeepsSettings() {
+    fixture::Reset();
+    fixture::packaged = false;
+    Context field;
+    ImeOwner ime;
+    ime->OnPushContext(&field);
+    BOOL eaten = FALSE;
+    ime->config_changed_ = true;
+    fixture::extra_info = static_cast<LPARAM>(0xDEADC0DEu);
+    (void)ime->OnTestKeyUp(&field, 'A', 0, &eaten);
+    (void)ime->OnKeyUp(&field, 'A', 0, &eaten);
+    Expect(ime->config_changed_.load(),
+           "key-up: Neokey's own key does not reload the settings");
+    fixture::extra_info = 0;
+    (void)ime->OnTestKeyUp(&field, 'A', 0, &eaten);
+    Expect(!ime->config_changed_.load(),
+           "key-up: the user's key does");
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1050,6 +1183,9 @@ int main() {
     TestExcelKeyOvertakingErase();
     TestExcelClosingQuoteCountsComposingWord();
     TestShortcutEndsDirectInlineWord();
+    TestUiaReconversionOnEmptyFields();
+    TestShorthandSelectionFromEdit();
+    TestInjectedKeyUpKeepsSettings();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);
