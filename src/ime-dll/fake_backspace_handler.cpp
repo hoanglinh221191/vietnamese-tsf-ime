@@ -406,6 +406,69 @@ bool IsNativeEnterReplayTargetApp(
     return is_target(host_process) || is_target(focused_process);
 }
 
+namespace {
+
+bool IsSameKeyboardKey(const KEYBDINPUT& a, const KEYBDINPUT& b) noexcept {
+    const bool a_unicode = (a.dwFlags & KEYEVENTF_UNICODE) != 0;
+    const bool b_unicode = (b.dwFlags & KEYEVENTF_UNICODE) != 0;
+    if (a_unicode != b_unicode) {
+        return false;
+    }
+    return a_unicode ? a.wScan == b.wScan : a.wVk == b.wVk;
+}
+
+}  // namespace
+
+size_t BuildReleaseOfHalfSentKeys(
+    const INPUT* records,
+    size_t sent,
+    INPUT* out,
+    size_t capacity) noexcept {
+    if (!records || !out || capacity == 0) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t i = sent; i > 0 && count < capacity; --i) {
+        const INPUT& press = records[i - 1];
+        if (press.type != INPUT_KEYBOARD ||
+            (press.ki.dwFlags & KEYEVENTF_KEYUP) != 0) {
+            continue;
+        }
+        bool owed = true;
+        for (size_t j = i; j < sent && owed; ++j) {
+            owed = !(records[j].type == INPUT_KEYBOARD &&
+                     (records[j].ki.dwFlags & KEYEVENTF_KEYUP) != 0 &&
+                     IsSameKeyboardKey(press.ki, records[j].ki));
+        }
+        for (size_t k = 0; k < count && owed; ++k) {
+            owed = !IsSameKeyboardKey(press.ki, out[k].ki);
+        }
+        if (!owed) {
+            continue;
+        }
+        out[count] = press;
+        out[count].ki.dwFlags |= KEYEVENTF_KEYUP;
+        out[count].ki.time = 0;
+        ++count;
+    }
+    return count;
+}
+
+void ReleaseHalfSentKeys(const INPUT* records, size_t sent) noexcept {
+    INPUT releases[8]{};
+    const size_t count = BuildReleaseOfHalfSentKeys(
+        records, sent, releases, std::size(releases));
+    if (count > 0) {
+        const UINT released = ::SendInput(
+            static_cast<UINT>(count), releases, sizeof(INPUT));
+        logger::LogFormat(
+            logger::Level::Warning,
+            L"Released %u of %zu key(s) a partial SendInput left down",
+            released, count);
+    }
+    SecureZeroMemory(releases, sizeof(releases));
+}
+
 EditDispatchOutcome SendSyntheticNativeKey(
     WORD vk,
     HWND target_hwnd,
@@ -427,6 +490,7 @@ EditDispatchOutcome SendSyntheticNativeKey(
     UINT sent = ::SendInput(2, inputs, sizeof(INPUT));
     if (sent != 2) {
         logger::LogFormat(logger::Level::Warning, L"SendSyntheticNativeKey sent %u of 2 inputs", sent);
+        ReleaseHalfSentKeys(inputs, sent);
     }
     return ClassifyEditDispatch(2, sent);
 }
@@ -470,6 +534,7 @@ void SendAltRelease(bool right_alt) {
     if (sent != count) {
         logger::LogFormat(logger::Level::Warning,
                           L"SendAltRelease sent %u of %zu inputs", sent, count);
+        ReleaseHalfSentKeys(inputs, sent);
     }
 }
 
@@ -683,10 +748,17 @@ EditDispatchOutcome DispatchSyntheticEdit(
     std::wstring_view chars,
     HWND target_hwnd,
     bool is_direct_post,
-    bool prefer_selection_replace) {
+    bool prefer_selection_replace,
+    EditDelivery* delivery) {
     if (backspace_count == 0 && chars.empty()) {
         return EditDispatchOutcome::Complete;
     }
+    const auto note_all_delivered = [&] {
+        if (delivery) {
+            delivery->backspaces += backspace_count;
+            delivery->chars += chars.size();
+        }
+    };
 
     // The direct-post path addresses one window queue, which already preserves
     // ordering, so keep dispatching message by message there.
@@ -697,6 +769,7 @@ EditDispatchOutcome DispatchSyntheticEdit(
         for (wchar_t ch : chars) {
             SendSyntheticUnicodeChar(ch, target_hwnd, true);
         }
+        note_all_delivered();
         return EditDispatchOutcome::Complete;
     }
 
@@ -720,14 +793,16 @@ EditDispatchOutcome DispatchSyntheticEdit(
         while (remaining > 0) {
             const size_t take = (std::min)(remaining, chunk);
             note(DispatchSyntheticEdit(
-                take, std::wstring_view{}, target_hwnd, false));
+                take, std::wstring_view{}, target_hwnd, false, false,
+                delivery));
             remaining -= take;
         }
         size_t offset = 0;
         while (offset < chars.size()) {
             const size_t take = (std::min)(chars.size() - offset, chunk);
             note(DispatchSyntheticEdit(
-                0, chars.substr(offset, take), target_hwnd, false));
+                0, chars.substr(offset, take), target_hwnd, false, false,
+                delivery));
             offset += take;
         }
         if (all_sent) {
@@ -746,11 +821,32 @@ EditDispatchOutcome DispatchSyntheticEdit(
     }
     const UINT sent = ::SendInput(
         static_cast<UINT>(count), inputs, sizeof(INPUT));
-    if (sent != count) {
+    if (sent >= count) {
+        note_all_delivered();
+    } else {
+        const DWORD error = ::GetLastError();
         logger::LogFormat(
             logger::Level::Warning,
             L"SendSyntheticEditBatch sent %u of %zu inputs (backspaces=%zu, chars=%zu, error=%lu)",
-            sent, count, backspace_count, chars.size(), ::GetLastError());
+            sent, count, backspace_count, chars.size(), error);
+        // The selection form leaves Shift down when it stops before the
+        // Lefts are done; any form can stop between a press and its release.
+        ReleaseHalfSentKeys(inputs, sent);
+        if (delivery) {
+            for (size_t i = 0; i < sent; ++i) {
+                const KEYBDINPUT& key = inputs[i].ki;
+                if ((key.dwFlags & KEYEVENTF_KEYUP) != 0) {
+                    continue;
+                }
+                if ((key.dwFlags & KEYEVENTF_UNICODE) != 0) {
+                    ++delivery->chars;
+                } else if (key.wVk == VK_BACK) {
+                    ++delivery->backspaces;
+                }
+            }
+        }
+        // What callers read next is why the send stopped.
+        ::SetLastError(error);
     }
     // Replacement text lives in wScan, so scrub the staging buffer.
     SecureZeroMemory(inputs, sizeof(inputs));
@@ -778,7 +874,9 @@ void SendSyntheticUnicodeChar(
     UINT sent = ::SendInput(2, inputs, sizeof(INPUT));
     if (sent != 2) {
         logger::LogFormat(logger::Level::Warning, L"SendSyntheticUnicodeChar sent %u of 2 inputs", sent);
+        ReleaseHalfSentKeys(inputs, sent);
     }
+    SecureZeroMemory(inputs, sizeof(inputs));
 }
 
 namespace {

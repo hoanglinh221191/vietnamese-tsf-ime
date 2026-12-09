@@ -868,13 +868,29 @@ inline void TrimView(std::wstring_view& value) {
     }
 }
 
+// A rule key is lowered exactly as the word typed is lowered when it is looked
+// up (core::rules::ToLower): A-Z and the Vietnamese capitals, nothing else.
+// Lowering only A-Z left "Đc=được" a rule nothing could ever match. The
+// settings app reads this file without the engine, so the capitals are spelt
+// out here; core_tests holds the two to the same result for every character.
+inline wchar_t LowerShorthandKeyChar(wchar_t c) noexcept {
+    if (c >= L'A' && c <= L'Z') {
+        return static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    constexpr std::wstring_view kUpper =
+        L"ÁÀẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬÉÈẺẼẸÊẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÚÙỦŨỤƯỨỪỬỮỰÝỲỶỸỴĐ";
+    constexpr std::wstring_view kLower =
+        L"áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđ";
+    static_assert(kUpper.size() == kLower.size());
+    const size_t at = kUpper.find(c);
+    return at == std::wstring_view::npos ? c : kLower[at];
+}
+
 inline std::wstring NormalizeShorthandKey(std::wstring_view key) {
     TrimView(key);
     std::wstring result(key);
     for (wchar_t& c : result) {
-        if (c >= L'A' && c <= L'Z') {
-            c = c - L'A' + L'a';
-        }
+        c = LowerShorthandKeyChar(c);
     }
     return result;
 }

@@ -5134,6 +5134,28 @@ void test_shorthand_config_helpers() {
     assert_eq(parsed.rules[0].value, L"VN override", "Shorthand parser last duplicate wins");
     assert_eq(parsed.rules[1].key, L"ko", "Shorthand parser lowercases ASCII keys");
     assert_eq(parsed.rules[1].value, L"không", "Shorthand parser trims value");
+
+    // A Vietnamese capital in a key is lowered as the typed word is when it is
+    // looked up; lowering A-Z alone left "Đc=được" unreachable.
+    {
+        const vn_ime::ShorthandParseResult vietnamese =
+            vn_ime::ParseShorthandRules(L"Đc=được\nỞĐ=ở đâu\n");
+        assert_true(vietnamese.rules.size() == 2,
+                    "Shorthand keys with Vietnamese capitals are kept");
+        assert_eq(vietnamese.rules[0].key, L"đc",
+                  "Shorthand parser lowers Đ in a key");
+        assert_eq(vietnamese.rules[1].key, L"ởđ",
+                  "Shorthand parser lowers toned Vietnamese capitals in a key");
+        bool same_as_lookup = true;
+        for (unsigned c = 1; c <= 0xFFFF && same_as_lookup; ++c) {
+            const wchar_t ch = static_cast<wchar_t>(c);
+            same_as_lookup =
+                vn_ime::LowerShorthandKeyChar(ch) ==
+                vn_ime::core::rules::ToLower(ch);
+        }
+        assert_true(same_as_lookup,
+                    "A rule key is lowered exactly as a looked-up word is");
+    }
     assert_true(
         parsed.limit_exceeded_lines == 0,
         "Ordinary shorthand rules do not trip resource limits");
@@ -11242,6 +11264,55 @@ void test_fake_backspace_and_coreldraw_compatibility() {
                     2, L"\u1ed7i", batch, 4) == 0,
                 "Undersized buffer is rejected instead of truncated");
 
+    // 5a. SendInput stops at the first event it cannot insert. Whatever it
+    // pressed and did not release goes back up, newest first, once each.
+    {
+        using vn_ime::fake_backspace::BuildReleaseOfHalfSentKeys;
+        INPUT owed[8]{};
+        const auto is_up = [](const INPUT& input, WORD vk) {
+            return input.type == INPUT_KEYBOARD && input.ki.wVk == vk &&
+                   (input.ki.dwFlags & KEYEVENTF_KEYUP) != 0;
+        };
+        const size_t classic = vn_ime::fake_backspace::BuildSyntheticEditInputs(
+            2, L"\u1ed7i", batch, kBatchCap);
+        assert_true(BuildReleaseOfHalfSentKeys(batch, 2, owed, 8) == 0 &&
+                        BuildReleaseOfHalfSentKeys(batch, 4, owed, 8) == 0,
+                    "A send that stopped between pairs owes nothing");
+        assert_true(BuildReleaseOfHalfSentKeys(batch, 3, owed, 8) == 1 &&
+                        is_up(owed[0], VK_BACK) &&
+                        owed[0].ki.dwExtraInfo ==
+                            static_cast<ULONG_PTR>(0xDEADC0DEu),
+                    "A Backspace pressed and not released is released, marked");
+        assert_true(BuildReleaseOfHalfSentKeys(batch, 5, owed, 8) == 1 &&
+                        (owed[0].ki.dwFlags &
+                         (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)) ==
+                            (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP) &&
+                        owed[0].ki.wScan == static_cast<WORD>(L'\u1ed7'),
+                    "A character pressed and not released is released");
+        assert_true(BuildReleaseOfHalfSentKeys(batch, classic, owed, 8) == 0,
+                    "A complete send owes nothing");
+
+        vn_ime::fake_backspace::BuildSyntheticEditInputs(
+            2, L"\u1ed7i", batch, kBatchCap, true);
+        assert_true(BuildReleaseOfHalfSentKeys(batch, 4, owed, 8) == 2 &&
+                        is_up(owed[0], VK_LEFT) && is_up(owed[1], VK_SHIFT) &&
+                        (owed[0].ki.dwFlags & KEYEVENTF_EXTENDEDKEY) != 0,
+                    "A selection cut short releases its Left, then its Shift");
+        assert_true(BuildReleaseOfHalfSentKeys(batch, 3, owed, 8) == 1 &&
+                        is_up(owed[0], VK_SHIFT),
+                    "A selection cut short between pairs still releases Shift");
+
+        INPUT twice[2]{};
+        twice[0].type = twice[1].type = INPUT_KEYBOARD;
+        twice[0].ki.wVk = twice[1].ki.wVk = VK_SHIFT;
+        assert_true(BuildReleaseOfHalfSentKeys(twice, 2, owed, 8) == 1,
+                    "A key pressed twice is released once");
+        assert_true(BuildReleaseOfHalfSentKeys(twice, 0, owed, 8) == 0 &&
+                        BuildReleaseOfHalfSentKeys(nullptr, 2, owed, 8) == 0,
+                    "Nothing sent owes nothing");
+        SecureZeroMemory(owed, sizeof(owed));
+    }
+
     // 5b. The selection form: CorelDRAW accepts a Backspace, echoes it back and
     // then does not apply it, so a rewrite there selects what it replaces and
     // types over it rather than deleting first.
@@ -11712,6 +11783,22 @@ void test_fake_backspace_and_coreldraw_compatibility() {
                     "One keystroke reported to both sinks is recognised by both");
         assert_true(mumu.pending_backspaces == 1,
                     "One keystroke reported to both sinks drains the echo once");
+
+        // A real Backspace within 40 ms of the echo: the first sink lets it
+        // through, and the second must not then take it for the echo's own
+        // trailing report - the host would delete a letter the engine kept.
+        vn_ime::SyntheticEditEchoState quick;
+        quick.marker_unreliable = true;
+        quick.Begin(1, 0, t + 3000);
+        assert_true(quick.Consume(VK_BACK, bs_lparam, t + 3000, test_sink) &&
+                        quick.Consume(VK_BACK, bs_lparam, t + 3000,
+                                      vn_ime::EchoSink::KeyDown),
+                    "The echo is recognised by both sinks");
+        assert_true(!quick.Consume(VK_BACK, bs_lparam, t + 3010, test_sink),
+                    "A real Backspace 10 ms later passes the first sink");
+        assert_true(!quick.Consume(VK_BACK, bs_lparam, t + 3010,
+                                   vn_ime::EchoSink::KeyDown),
+                    "and the second sink does not swallow it");
     }
 
     // Backspace on a word shown as its keys. It used to type what was left

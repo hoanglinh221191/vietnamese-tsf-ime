@@ -452,6 +452,8 @@ struct Document final : ITfDocumentMgr {
 struct Composition final : ITfComposition {
     MOCK_REFS
     Range& range;
+    HRESULT end_result = S_OK;
+    unsigned end_requests = 0;
     explicit Composition(Range& value) : range(value) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
         *output = nullptr;
@@ -461,7 +463,7 @@ struct Composition final : ITfComposition {
     HRESULT STDMETHODCALLTYPE GetRange(ITfRange** output) override { *output = &range; range.AddRef(); return S_OK; }
     HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE EndComposition(TfEditCookie) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE EndComposition(TfEditCookie) override { ++end_requests; return end_result; }
 };
 
 struct ThreadManager final : ITfThreadMgr, ITfSource, ITfKeystrokeMgr {
@@ -1164,6 +1166,96 @@ void TestInjectedKeyUpKeepsSettings() {
            "key-up: the user's key does");
 }
 
+// Scintilla messages carry pointers into this process; a window of that class
+// in another process is not one of ours to send them to.
+void TestScintillaInAnotherProcess() {
+    fixture::Reset();
+    fixture::window_class = L"Scintilla";
+    const HWND own = reinterpret_cast<HWND>(1);
+    const HWND foreign = reinterpret_cast<HWND>(2);
+    Expect(vn_ime::IsOwnScintillaWindow(own) &&
+               !vn_ime::IsOwnScintillaWindow(foreign),
+           "Scintilla: only a window of this process counts");
+    ImeOwner ime;
+    ime->engine_.ProcessKey(L'b');
+    ime->scintilla_direct_inline_byte_length_ = 1;
+    ime->direct_inline_display_length_ = 1;
+    Expect(!ime->ProcessScintillaDirectBackspace(foreign) &&
+               !ime->ReplaceDirectInlineWordWithKeys(foreign, L"b"),
+           "Scintilla: nothing is sent to a window in another process");
+}
+
+// A read-only session cannot end a composition. When TSF keeps it, so does
+// Neokey: the word is still there to be committed by the next session.
+void TestEndCompositionFailureKeepsWord() {
+    fixture::Reset();
+    Context context;
+    Composition composition(context.range);
+    ImeOwner ime;
+    ime->active_composition_ = vn_ime::ComPtr<ITfComposition>(&composition);
+    ime->engine_.ProcessKey(L'a');
+    composition.end_result = TF_E_NOLOCK;
+    Expect(FAILED(ime->EndComposition(1, false)) &&
+               ime->HasActiveComposition() &&
+               ime->engine_.GetRawString() == L"a",
+           "EndComposition: a refused end keeps the composition and its word");
+    composition.end_result = S_OK;
+    Expect(SUCCEEDED(ime->EndComposition(1, false)) &&
+               !ime->HasActiveComposition() &&
+               ime->engine_.GetRawString().empty() &&
+               composition.end_requests == 2,
+           "EndComposition: an accepted end forgets it");
+}
+
+// A sink called with no context has no document to write to: every key goes
+// to the host as typed, and nothing is committed into nowhere.
+void TestKeysWithoutContextPassThrough() {
+    fixture::Reset();
+    Context context;
+    Composition composition(context.range);
+    ImeOwner ime;
+    ime->active_composition_ = vn_ime::ComPtr<ITfComposition>(&composition);
+    ime->engine_.ProcessKey(L'a');
+    BOOL eaten = TRUE;
+    Expect(SUCCEEDED(ime->OnTestKeyDown(nullptr, 'S', 0, &eaten)) && !eaten,
+           "null context: OnTestKeyDown lets the key through");
+    eaten = TRUE;
+    Expect(SUCCEEDED(ime->OnKeyDown(nullptr, 'S', 0, &eaten)) && !eaten,
+           "null context: OnKeyDown lets the key through");
+    ime->CommitCompositionAsync(nullptr);
+    Expect(!ime->CommitCompositionSync(nullptr) &&
+               composition.end_requests == 0 && ime->HasActiveComposition(),
+           "null context: no commit is attempted");
+    ime->active_composition_.Reset();
+}
+
+// The host refused the commit's lock and the session was queued. What the
+// engine held is kept with it, so a focus change that clears the engine
+// before it runs does not leave the word judged as having no keys.
+void TestQueuedCommitKeepsKeys() {
+    fixture::Reset();
+    Context context;
+    context.refuse_sync = true;
+    Composition composition(context.range);
+    ImeOwner ime;
+    ime->active_composition_ = vn_ime::ComPtr<ITfComposition>(&composition);
+    ime->engine_.ProcessKey(L'a');
+    ime->engine_.ProcessKey(L's');
+    Expect(ime->CommitCompositionSync(&context) && context.queued.size() == 1,
+           "queued commit: a refused sync commit is queued");
+    if (context.queued.size() == 1) {
+        auto* session = static_cast<vn_ime::EditSession*>(context.queued[0].Get());
+        const auto& queued = session->queued_commit_input();
+        Expect(queued.raw == L"as" &&
+                   queued.display == ime->engine_.GetDisplayString(),
+               "queued commit: the keys and the word are kept with it");
+    }
+    ime->engine_.SecureClear();
+    context.RunQueued();
+    Expect(!ime->HasActiveComposition(),
+           "queued commit: the queued session still ends the composition");
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1186,6 +1278,10 @@ int main() {
     TestUiaReconversionOnEmptyFields();
     TestShorthandSelectionFromEdit();
     TestInjectedKeyUpKeepsSettings();
+    TestScintillaInAnotherProcess();
+    TestEndCompositionFailureKeepsWord();
+    TestKeysWithoutContextPassThrough();
+    TestQueuedCommitKeepsKeys();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

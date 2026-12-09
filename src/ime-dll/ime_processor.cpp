@@ -89,7 +89,6 @@ struct TelegramResumeTimerRegistration {
     VietnameseIME* owner = nullptr;
 };
 
-thread_local TelegramResumeTimerRegistration g_telegram_resume_timer;
 thread_local TelegramResumeTimerRegistration g_telegram_raw_replay_timer;
 thread_local TelegramResumeTimerRegistration g_paced_synthetic_edit_timer;
 thread_local TelegramResumeTimerRegistration g_excel_edit_entry_resume_timer;
@@ -170,8 +169,6 @@ inline constexpr ULONGLONG kSyntheticEditCrowdingWindowMs = 40;
 // floor, not a promise - which is the right side to err on.
 inline constexpr UINT kSyntheticBurstGapMs = 30;
 
-inline constexpr UINT kTelegramResumeTimerDelayMs = 5;
-inline constexpr UINT kTelegramSelectionRetryDelayMs = 8;
 inline constexpr UINT kTelegramRawReplayDelayMs = 16;
 
 struct EditSessionDispatchResult {
@@ -852,6 +849,22 @@ bool ClassNameEquals(HWND hwnd, const wchar_t* expected) {
     return _wcsicmp(class_name.c_str(), expected) == 0;
 }
 
+// A window of this process. GetBestFocusWindow falls back to the foreground
+// thread's focus when this thread has none, and during a switch that is another
+// program's window. Scintilla's messages sit above WM_USER, so Windows passes
+// their pointers across unchanged: an SCI_REPLACESEL sent there would have
+// Notepad++ read this process's address as one of its own.
+bool IsOwnProcessWindow(HWND hwnd) noexcept {
+    if (!hwnd) return false;
+    DWORD process_id = 0;
+    ::GetWindowThreadProcessId(hwnd, &process_id);
+    return process_id == ::GetCurrentProcessId();
+}
+
+bool IsOwnScintillaWindow(HWND hwnd) {
+    return IsOwnProcessWindow(hwnd) && ClassNameEquals(hwnd, L"Scintilla");
+}
+
 bool WindowOrAncestorHasClass(HWND hwnd, const wchar_t* expected) {
     for (HWND current = hwnd; current != nullptr; current = ::GetParent(current)) {
         if (ClassNameEquals(current, expected)) {
@@ -1236,7 +1249,7 @@ auto_capitalize::HostProbe ProbeAutoCapitalizeAtRange(
 
 bool ShouldAutoCapitalizeAtFocusedControl() {
     HWND hwnd = GetBestFocusWindow();
-    if (!hwnd) return false;
+    if (!hwnd || !IsOwnProcessWindow(hwnd)) return false;
 
     wchar_t class_name[64] = {0};
     if (::GetClassNameW(hwnd, class_name, 64) == 0) {
@@ -2059,7 +2072,6 @@ enum class EditAction {
     // kept: Alt+Backspace. RestoreRaw reopens the word instead.
     RestoreRawAsTyped,
     SmartUndoCorrection,
-    ResumeTelegramCommittedWord,
     CancelTelegramNativeSelection,
     CommitEscRaw,
     // The composition ends with the text it shows, and nothing at commit
@@ -2070,6 +2082,27 @@ enum class EditAction {
     BrowserUrlReconvertApply,
     StartCompositionWithText,
 };
+
+// The actions whose sessions are requested with TF_ES_READ only. Nothing in
+// them may write to the document, ending a composition included.
+constexpr bool IsReadOnlyEditAction(EditAction action) noexcept {
+    switch (action) {
+        case EditAction::ReconvertTest:
+        case EditAction::QueryReconversionRange:
+        case EditAction::ReadReconversionText:
+        case EditAction::CheckPassword:
+        case EditAction::DetectBrowserTextInputMode:
+        case EditAction::DetectTextInputScope:
+        case EditAction::DetectEnterReplayScope:
+        case EditAction::CaptureShorthandSelection:
+        case EditAction::SelectionIsNonEmpty:
+        case EditAction::ReadExcelFormulaPrefix:
+        case EditAction::BrowserUrlReconvertTest:
+            return true;
+        default:
+            return false;
+    }
+}
 
 class EditSession : public ITfEditSession {
 public:
@@ -2101,6 +2134,17 @@ public:
         if (pic_) pic_->AddRef();
     }
 
+    // Called when a commit has to be queued: see QueuedCommitInput.
+    void SnapshotQueuedCommitInput() {
+        if (!ime_ || action_ != EditAction::Commit) {
+            return;
+        }
+        queued_commit_.raw = ime_->engine_.GetRawString();
+        queued_commit_.pre_speller =
+            ime_->engine_.GetPreCorrectionDisplayString();
+        queued_commit_.display = ime_->engine_.GetDisplayString();
+    }
+
     virtual ~EditSession() noexcept {
         SecureEraseString(result_text_);
         SecureEraseString(str_);
@@ -2122,6 +2166,9 @@ public:
     }
     const std::wstring& get_result_text() const noexcept { return result_text_; }
     const std::wstring& get_source_text() const noexcept { return str_; }
+    const VietnameseIME::QueuedCommitInput& queued_commit_input() const noexcept {
+        return queued_commit_;
+    }
     ITfRange* detach_result_range() noexcept { return result_range_.Detach(); }
 
     // The address bar asked to be retyped rather than written to. The keys
@@ -2428,7 +2475,13 @@ public:
         if (ime_->IsSecureInputContext()) {
             logger::Log(logger::Level::Info, L"EditSession: secure context detected, clearing state and skipping action");
             if (ime_->HasActiveComposition()) {
-                ime_->EndComposition(ec);
+                // A session asked for with a read lock cannot end the
+                // composition; one that can write is queued to do it.
+                if (IsReadOnlyEditAction(action_)) {
+                    ime_->QueueFinishCompositionAsShown();
+                } else {
+                    ime_->EndComposition(ec);
+                }
             }
             ime_->ClearSensitiveState(false);
             return S_OK;
@@ -2446,11 +2499,6 @@ public:
         if (action_ == EditAction::SmartUndoCorrection) {
             action_succeeded_ =
                 ime_->TrySmartUndoLastCommittedCorrection(ec, pic_);
-            return S_OK;
-        }
-
-        if (action_ == EditAction::ResumeTelegramCommittedWord) {
-            action_succeeded_ = ime_->ResumeTelegramCommittedWord(ec, pic_);
             return S_OK;
         }
 
@@ -3260,7 +3308,7 @@ public:
                     VietnameseIME::AppliedCompositionTransform transform =
                         ime_->ApplyCompositionCommitTransforms(
                             ec, pic_, transform_delimiter,
-                            replay_vk_ == 0);
+                            replay_vk_ == 0, &queued_commit_);
                     if (ime_->HasPendingShorthandCaretTransaction()) {
                         // Smart Undo assumes the caret remains after the word.
                         // A CURSOR snippet intentionally violates that contract.
@@ -3760,6 +3808,8 @@ private:
     WORD replay_vk_ = 0;
     wchar_t host_owned_commit_delimiter_ = L'\0';
     ULONGLONG input_scope_generation_ = 0;
+    // Filled only when a commit is queued; zeroed by its own destructor.
+    VietnameseIME::QueuedCommitInput queued_commit_;
 };
 
 
@@ -4315,6 +4365,13 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         *pfEaten = FALSE;
         return S_OK;
     }
+    // No document has the focus - TSF does not promise one. Nothing below has
+    // anywhere to read or write, so the key goes to the host as typed; only a
+    // hotkey is still Neokey's.
+    if (!pic && !hotkey_claimed) {
+        *pfEaten = FALSE;
+        return S_OK;
+    }
 
     if (telegram_raw_replay_state_.IsPending() &&
         !IsTelegramRawReplayMarker(extra_info) &&
@@ -4823,6 +4880,11 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
         *pfEaten = hotkeyEaten;
         return S_OK;
     }
+    // As in OnTestKeyDown: with no document focused, the key is the host's.
+    if (!pic) {
+        *pfEaten = FALSE;
+        return S_OK;
+    }
 
     if (IsEnglishRestoreHotkey(wParam) && HasEnglishRestoreTarget(pic)) {
         const bool restored = RestoreEnglishForHotkey(pic);
@@ -5116,7 +5178,16 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
             }
         }
 
+        // The same conditions as the Smart Undo route above and OnTestKeyDown's
+        // own gate: a host that calls only this sink reaches here directly,
+        // and Shift+Backspace, English mode or a blocked app must not reopen
+        // the word. Ctrl, Alt and Win have already returned.
+        const bool resume_allowed =
+            !HasTextShortcutModifier() && !IsKeyDown(VK_SHIFT) &&
+            typing_mode_ == 0 && !IsCurrentAppBlocked(pic) &&
+            !IsBuiltInNativeBypassProcess(GetFocusedProcessName());
         if (wParam == VK_BACK && !active_composition_ && last_commit_undo_ &&
+            resume_allowed &&
             !(last_commit_undo_->is_tsf && IsTelegramProcess())) {
             if (IsCommitUndoRestoreWindowValid(
                     GetTickCount64(), last_commit_undo_->committed_tick)) {
@@ -7920,18 +7991,15 @@ void VietnameseIME::EndWordAfterUndeliveredEdit() noexcept {
     ResetDirectInlineState();
 }
 
-// SendInput stops at the first event it cannot insert, and a burst is down/up
-// pairs: when it stops between the two, the key's down went out and its up did
-// not. The up is sent on its own so the key is not left held.
+// SendInput stops at the first event it cannot insert. Whatever it pressed
+// and did not release - the key of a half-sent pair, the Shift that wraps a
+// burst - goes back up, so the host does not read the next keys with it held.
 void VietnameseIME::ReleaseUndeliveredKeyUp(
     const INPUT* records, size_t count, UINT sent) noexcept {
-    if (!records || sent >= count || sent % 2 == 0 ||
-        (records[sent].ki.dwFlags & KEYEVENTF_KEYUP) == 0) {
+    if (!records || sent == 0 || sent >= count) {
         return;
     }
-    INPUT key_up = records[sent];
-    ::SendInput(1, &key_up, sizeof(INPUT));
-    SecureZeroMemory(&key_up, sizeof(key_up));
+    vn_ime::fake_backspace::ReleaseHalfSentKeys(records, sent);
 }
 
 // Emits exactly one burst: the records of one SendInput call, arming the echo
@@ -9720,7 +9788,9 @@ bool VietnameseIME::ProcessExplorerEditBackspace() {
 bool VietnameseIME::IsNotepadPlusPlusDirectInlineFocused() const {
     std::wstring process_name = host_process_name_.empty() ? GetFocusedProcessName() : host_process_name_;
     HWND hwnd = GetBestFocusWindow();
-    if (!hwnd) return false;
+    // Every direct path writes into this window, Edit ones included: one in
+    // another program is never the word being typed here.
+    if (!hwnd || !IsOwnProcessWindow(hwnd)) return false;
     std::wstring class_name = GetClassNameOrEmpty(hwnd);
     
     if (ShouldUseNotepadPlusPlusDirectInline(process_name, class_name)) {
@@ -9759,6 +9829,9 @@ bool VietnameseIME::IsCustomDirectApp(DirectAppMode* mode) const {
 
 bool VietnameseIME::HasNotepadPlusPlusNativeSelection() const {
     HWND hwnd = GetBestFocusWindow();
+    if (!IsOwnProcessWindow(hwnd)) {
+        return false;
+    }
     std::wstring class_name = GetClassNameOrEmpty(hwnd);
     if (_wcsicmp(class_name.c_str(), L"Edit") == 0) {
         DWORD sel_start = 0;
@@ -10093,7 +10166,7 @@ bool VietnameseIME::ProcessWin32EditDirectCommitChar(HWND hwnd, wchar_t ch) {
 }
 
 bool VietnameseIME::ProcessScintillaDirectChar(HWND hwnd, wchar_t ch) {
-    if (!hwnd || ch == 0 || IsSecureInputContext() || !ClassNameEquals(hwnd, L"Scintilla")) {
+    if (!hwnd || ch == 0 || IsSecureInputContext() || !IsOwnScintillaWindow(hwnd)) {
         return false;
     }
 
@@ -10162,7 +10235,7 @@ bool VietnameseIME::ProcessScintillaDirectChar(HWND hwnd, wchar_t ch) {
 }
 
 bool VietnameseIME::ProcessScintillaDirectBackspace(HWND hwnd) {
-    if (!hwnd || IsSecureInputContext() || !ClassNameEquals(hwnd, L"Scintilla") || !HasDirectInlineState()) {
+    if (!hwnd || IsSecureInputContext() || !IsOwnScintillaWindow(hwnd) || !HasDirectInlineState()) {
         return false;
     }
 
@@ -10218,8 +10291,75 @@ bool VietnameseIME::ProcessScintillaDirectBackspace(HWND hwnd) {
     return true;
 }
 
+// The word being written straight into a Scintilla or Edit control replaced by
+// the keys that typed it, in one write: Esc and Alt+Backspace in Notepad++,
+// classic Notepad and Explorer's rename box. False, with nothing written, when
+// the caret has left the end of the word.
+//
+// It used to clear the engine and then send one direct Backspace per letter
+// and one direct key per key. The first Backspace already found an empty word
+// and wiped the whole span; the keys then went back through the engine, so
+// "bowi" came out "bơi" again and the word was given back as nothing.
+bool VietnameseIME::ReplaceDirectInlineWordWithKeys(
+    HWND hwnd, const std::wstring& keys) {
+    if (!hwnd || keys.empty() || IsSecureInputContext() ||
+        !IsOwnProcessWindow(hwnd) || !HasDirectInlineState()) {
+        return false;
+    }
+    if (IsOwnScintillaWindow(hwnd)) {
+        constexpr LRESULT SCI_GETSELECTIONSTART = 2143;
+        constexpr LRESULT SCI_GETSELECTIONEND = 2145;
+        constexpr LRESULT SCI_SETSEL = 2160;
+        constexpr LRESULT SCI_REPLACESEL = 2170;
+        const LRESULT sel_start_lr = ::SendMessageW(hwnd, SCI_GETSELECTIONSTART, 0, 0);
+        const LRESULT sel_end_lr = ::SendMessageW(hwnd, SCI_GETSELECTIONEND, 0, 0);
+        if (sel_start_lr < 0 || sel_end_lr < 0) {
+            return false;
+        }
+        const size_t sel_start = static_cast<size_t>((std::min)(sel_start_lr, sel_end_lr));
+        const size_t sel_end = static_cast<size_t>((std::max)(sel_start_lr, sel_end_lr));
+        if (!CanContinueScintillaDirectInline(
+                scintilla_direct_inline_byte_length_ > 0,
+                scintilla_direct_inline_start_,
+                scintilla_direct_inline_byte_length_, sel_start, sel_end)) {
+            return false;
+        }
+        std::string keys_utf8;
+        if (!ConvertWideToUtf8(keys, keys_utf8)) {
+            SecureEraseStringUtf8(keys_utf8);
+            return false;
+        }
+        const size_t replace_start = scintilla_direct_inline_start_;
+        const size_t replace_end =
+            scintilla_direct_inline_start_ + scintilla_direct_inline_byte_length_;
+        ::SendMessageW(hwnd, SCI_SETSEL, replace_start, replace_end);
+        ::SendMessageW(hwnd, SCI_REPLACESEL, 0,
+                       reinterpret_cast<LPARAM>(keys_utf8.c_str()));
+        SecureEraseStringUtf8(keys_utf8);
+        return true;
+    }
+    if (ClassNameEquals(hwnd, L"Edit")) {
+        DWORD sel_start = 0;
+        DWORD sel_end = 0;
+        ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start),
+                       reinterpret_cast<LPARAM>(&sel_end));
+        if (!CanContinueWin32EditDirectInline(
+                direct_inline_display_length_, win32_direct_inline_caret_,
+                sel_start, sel_end)) {
+            return false;
+        }
+        const DWORD replace_start =
+            sel_start - static_cast<DWORD>(direct_inline_display_length_);
+        ::SendMessageW(hwnd, EM_SETSEL, replace_start, sel_end);
+        ::SendMessageW(hwnd, EM_REPLACESEL, TRUE,
+                       reinterpret_cast<LPARAM>(keys.c_str()));
+        return true;
+    }
+    return false;
+}
+
 bool VietnameseIME::ProcessScintillaDirectCommitChar(HWND hwnd, wchar_t ch) {
-    if (!hwnd || ch == 0 || IsSecureInputContext() || !ClassNameEquals(hwnd, L"Scintilla")) {
+    if (!hwnd || ch == 0 || IsSecureInputContext() || !IsOwnScintillaWindow(hwnd)) {
         return false;
     }
 
@@ -10853,7 +10993,7 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
         return false;
     }
     HWND hwnd = GetBestFocusWindow();
-    if (!hwnd || !ClassNameEquals(hwnd, L"Scintilla")) {
+    if (!hwnd || !IsOwnScintillaWindow(hwnd)) {
         return false;
     }
 
@@ -11684,14 +11824,11 @@ DWORD WINAPI SendDelayedNativeKeyThread(LPVOID parameter) {
         if (sent == 0) {
             ::Sleep(20);
             sent = ::SendInput(count, inputs, sizeof(INPUT));
-        } else if (wrap_shift && sent < count) {
-            // Never leave Shift down: whatever went out, it goes back up.
-            INPUT release{};
-            release.type = INPUT_KEYBOARD;
-            release.ki.wVk = VK_SHIFT;
-            release.ki.dwFlags = KEYEVENTF_KEYUP;
-            release.ki.dwExtraInfo = 0xDEADC0DE;
-            ::SendInput(1, &release, sizeof(INPUT));
+        }
+        // Never leave a key down, from either attempt: Shift, or the key
+        // itself when the send stopped between its press and its release.
+        if (sent > 0 && sent < count) {
+            vn_ime::fake_backspace::ReleaseHalfSentKeys(inputs, sent);
         }
         if (sent == 0 && key->target_hwnd && ::IsWindow(key->target_hwnd)) {
             const UINT scan_code = ::MapVirtualKeyW(key->vk, MAPVK_VK_TO_VSC);
@@ -11795,16 +11932,27 @@ bool VietnameseIME::SendSyntheticEditBatch(
     // service reprocess its own injected keys.
     synthetic_edit_echo_.Begin(
         backspace_count, chars.length(), ::GetTickCount64());
-    const bool sent = vn_ime::fake_backspace::SendSyntheticEditBatch(
-        backspace_count, chars, hwnd, direct_post);
-    if (!sent) {
-        const DWORD error = ::GetLastError();
-        // Keys that never left will never come back; counted, they would
-        // leave the guard armed for keys the user really presses.
-        synthetic_edit_echo_.Forget(backspace_count, chars.length());
-        NoteInjectedInputRefused(L"synthetic edit", error);
+    vn_ime::fake_backspace::EditDelivery delivered;
+    const vn_ime::fake_backspace::EditDispatchOutcome outcome =
+        vn_ime::fake_backspace::DispatchSyntheticEdit(
+            backspace_count, chars, hwnd, direct_post, false, &delivered);
+    if (outcome == vn_ime::fake_backspace::EditDispatchOutcome::Complete) {
+        return true;
     }
-    return sent;
+    const DWORD error = ::GetLastError();
+    // Keys that never left will never come back; counted, they would leave
+    // the guard armed for keys the user really presses. Those that did leave
+    // stay counted: they are on their way back.
+    synthetic_edit_echo_.Forget(
+        backspace_count - (std::min)(backspace_count, delivered.backspaces),
+        chars.length() - (std::min)(chars.length(), delivered.chars));
+    if (outcome == vn_ime::fake_backspace::EditDispatchOutcome::NothingSent) {
+        NoteInjectedInputRefused(L"synthetic edit", error);
+        return false;
+    }
+    // Part of it went, so the host is not refusing injected input, and the
+    // host has already acted on what went.
+    return true;
 }
 
 void VietnameseIME::EnsureInkscapeSubclassed() {
@@ -12471,6 +12619,16 @@ STDMETHODIMP VietnameseIME::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttr
 
 STDMETHODIMP VietnameseIME::OnCompositionTerminated([[maybe_unused]] TfEditCookie ecWrite, [[maybe_unused]] ITfComposition *pComposition) {
     logger::Log(logger::Level::Info, L"OnCompositionTerminated called");
+
+    // A composition this service is no longer tracking ended. The one it is
+    // tracking now, and everything that goes with it, is not that one's to
+    // tear down.
+    if (pComposition && active_composition_ &&
+        !IsSameComObject(pComposition, active_composition_.Get())) {
+        logger::Log(logger::Level::Warning,
+                    L"OnCompositionTerminated: not the active composition; kept");
+        return S_OK;
+    }
     
     // Unadvise Mouse Sink
     if (mouse_cookie_ != 0 && pComposition) {
@@ -13038,7 +13196,7 @@ VietnameseIME::FinalizeShorthandCaretTransaction(
 VietnameseIME::AppliedCompositionTransform
 VietnameseIME::ApplyCompositionCommitTransforms(
     TfEditCookie ec, ITfContext* pic, wchar_t delimiter,
-    bool allow_cursor) {
+    bool allow_cursor, const QueuedCommitInput* queued) {
     AppliedCompositionTransform applied;
     if (!active_composition_) {
         return applied;
@@ -13108,6 +13266,14 @@ VietnameseIME::ApplyCompositionCommitTransforms(
                 std::wstring raw = engine_.GetRawString();
                 std::wstring pre_speller =
                     engine_.GetPreCorrectionDisplayString();
+                // A queued commit whose engine was cleared before it ran: the
+                // word is judged from what the engine held when it was queued,
+                // as long as that is still the word in the document.
+                if (raw.empty() && queued && !queued->raw.empty() &&
+                    queued->display == commit_text) {
+                    raw.assign(queued->raw);
+                    pre_speller.assign(queued->pre_speller);
+                }
                 std::wstring previous_token;
                 const bool commit_is_readable =
                     !secure_input && delimiter == L' ' && !IsExcelApp() &&
@@ -13272,23 +13438,34 @@ VietnameseIME::ApplyCompositionCommitTransforms(
                 if (SUCCEEDED(context_range->GetText(ec, 0, buf, 31, &fetched)) && fetched > 0) {
                     std::wstring preceding_text(buf, fetched);
                     if (HasSentenceBoundaryBeforeCaret(preceding_text)) {
-                        wchar_t comp_buf[256] = {0};
-                        ULONG comp_fetched = 0;
-                        comp_range->GetText(ec, 0, comp_buf, 255, &comp_fetched);
-                        if (comp_fetched > 0) {
-                            std::wstring comp_text(comp_buf, comp_fetched);
-                            const wchar_t uppercase_first =
-                                core::rules::ToUpper(comp_text[0]);
-                            if (NeedsAutoCapitalizeRewrite(
-                                    comp_text[0], uppercase_first)) {
-                                comp_text[0] = uppercase_first;
-                                comp_range->SetText(
-                                    ec, 0, comp_text.c_str(),
-                                    static_cast<LONG>(comp_text.length()));
+                        // The first character alone is read and rewritten.
+                        // Writing the whole composition back cut an expansion
+                        // longer than the 255 characters read, and replacing
+                        // the whole range moved a {{CURSOR}} placed inside it
+                        // back to its start.
+                        ComPtr<ITfRange> first_range;
+                        if (SUCCEEDED(comp_range->Clone(first_range.GetAddressOf())) &&
+                            first_range) {
+                            first_range->Collapse(ec, TF_ANCHOR_START);
+                            LONG first_shifted = 0;
+                            wchar_t first_char = 0;
+                            ULONG first_fetched = 0;
+                            if (SUCCEEDED(first_range->ShiftEnd(
+                                    ec, 1, &first_shifted, nullptr)) &&
+                                first_shifted == 1 &&
+                                SUCCEEDED(first_range->GetText(
+                                    ec, 0, &first_char, 1, &first_fetched)) &&
+                                first_fetched == 1) {
+                                const wchar_t uppercase_first =
+                                    core::rules::ToUpper(first_char);
+                                if (NeedsAutoCapitalizeRewrite(
+                                        first_char, uppercase_first)) {
+                                    first_range->SetText(
+                                        ec, 0, &uppercase_first, 1);
+                                }
                             }
-                            SecureEraseString(comp_text);
+                            first_char = 0;
                         }
-                        SecureEraseBuffer(comp_buf, 256);
                     }
                     SecureEraseString(preceding_text);
                 }
@@ -13383,28 +13560,23 @@ HRESULT VietnameseIME::EndComposition(
     // The commit source owns the caret policy. Internal SetText transforms can
     // move the host selection transiently and must not be mistaken for a click.
     const CommitCaretPolicy caret_policy = pending_commit_caret_policy_;
-    
-    // Unadvise Mouse Sink
-    if (mouse_cookie_ != 0) {
+
+    // The composition is held here, and the document it lives in read now, so
+    // both are still to hand once TSF has ended it (as AbortComposition does).
+    ComPtr<ITfComposition> composition = active_composition_;
+    ComPtr<ITfContext> composition_context;
+    {
         ComPtr<ITfRange> comp_range;
-        if (SUCCEEDED(active_composition_->GetRange(comp_range.GetAddressOf())) && comp_range) {
-            ComPtr<ITfContext> context;
-            if (SUCCEEDED(comp_range->GetContext(context.GetAddressOf())) && context) {
-                ComPtr<ITfMouseTracker> mouse_tracker;
-                if (SUCCEEDED(context->QueryInterface(IID_ITfMouseTracker, reinterpret_cast<void**>(mouse_tracker.GetAddressOf())))) {
-                    HRESULT hrMouse = mouse_tracker->UnadviseMouseSink(mouse_cookie_);
-                    logger::LogFormat(logger::Level::Info, L"EndComposition: UnadviseMouseSink returned hr = 0x%08X", hrMouse);
-                }
-            }
+        if (SUCCEEDED(composition->GetRange(comp_range.GetAddressOf())) && comp_range) {
+            comp_range->GetContext(composition_context.GetAddressOf());
         }
-        mouse_cookie_ = 0;
     }
 
     if (ShouldMoveCommitCaretToCompositionEnd(caret_policy)) {
         // Keyboard commits finalize at the composition end. Mouse-triggered
         // commits preserve the host's newly positioned caret instead.
         ComPtr<ITfRange> final_comp_range;
-        if (SUCCEEDED(active_composition_->GetRange(final_comp_range.GetAddressOf())) && final_comp_range) {
+        if (SUCCEEDED(composition->GetRange(final_comp_range.GetAddressOf())) && final_comp_range) {
             ComPtr<ITfContext> context;
             if (SUCCEEDED(final_comp_range->GetContext(context.GetAddressOf())) && context) {
                 ComPtr<ITfRange> caret_range;
@@ -13420,6 +13592,30 @@ HRESULT VietnameseIME::EndComposition(
                 }
             }
         }
+    }
+
+    HRESULT hr = composition->EndComposition(ec);
+    if (FAILED(hr)) {
+        // TSF still has the composition - a session holding only a read lock
+        // cannot end one. Forgetting it here would leave it open in the
+        // document with nothing tracking it, and its own termination later
+        // would be taken for whichever composition came after. Kept, it ends
+        // with the next edit session that can write.
+        logger::LogFormat(logger::Level::Warning,
+            L"EndComposition: TSF kept the composition, hr = 0x%08X", hr);
+        return hr;
+    }
+
+    // Unadvise Mouse Sink
+    if (mouse_cookie_ != 0) {
+        if (composition_context) {
+            ComPtr<ITfMouseTracker> mouse_tracker;
+            if (SUCCEEDED(composition_context->QueryInterface(IID_ITfMouseTracker, reinterpret_cast<void**>(mouse_tracker.GetAddressOf())))) {
+                HRESULT hrMouse = mouse_tracker->UnadviseMouseSink(mouse_cookie_);
+                logger::LogFormat(logger::Level::Info, L"EndComposition: UnadviseMouseSink returned hr = 0x%08X", hrMouse);
+            }
+        }
+        mouse_cookie_ = 0;
     }
 
     if (active_subclassed_hwnd_ != nullptr) {
@@ -13443,7 +13639,6 @@ HRESULT VietnameseIME::EndComposition(
         logger::LogFormat(logger::Level::Info, L"EndComposition (Excel QuotedText): added %zu chars, total quote_chars=%zu",
                           engine_.GetDisplayString().length(), excel_quote_chars_);
     }
-    HRESULT hr = active_composition_->EndComposition(ec);
     active_composition_.Reset();
     ClearSensitiveState(false);
     return hr;
@@ -13621,11 +13816,12 @@ HRESULT VietnameseIME::UpdateCompositionText(TfEditCookie ec, ITfContext* pic, I
 }
 
 void VietnameseIME::CommitCompositionAsync(ITfContext* pic, WORD replay_vk) {
-    if (!active_composition_) return;
+    if (!active_composition_ || !pic) return;
     
-    ComPtr<ITfEditSession> session;
+    ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, pic, EditAction::Commit, L'\0', nullptr, replay_vk));
     if (session) {
+        session->SnapshotQueuedCommitInput();
         HRESULT hr = 0;
         pic->RequestEditSession(client_id_, session.Get(), TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
     }
@@ -13688,9 +13884,9 @@ bool VietnameseIME::CommitCompositionSync(
     ITfContext* pic,
     WORD replay_vk,
     wchar_t host_owned_commit_delimiter) {
-    if (!active_composition_) return false;
+    if (!active_composition_ || !pic) return false;
 
-    ComPtr<ITfEditSession> session;
+    ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(
         this, pic, EditAction::Commit, L'\0', nullptr, replay_vk,
         host_owned_commit_delimiter));
@@ -13703,6 +13899,7 @@ bool VietnameseIME::CommitCompositionSync(
         return true;
     }
     logger::LogFormat(logger::Level::Warning, L"CommitCompositionSync: Sync request failed (hrReq = 0x%08X, hr = 0x%08X), falling back to async", hrReq, hr);
+    session->SnapshotQueuedCommitInput();
     hr = E_FAIL;
     hrReq = pic->RequestEditSession(client_id_, session.Get(), TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
     const bool accepted = vn_ime::IsEditSessionAccepted(hrReq, hr);
@@ -14538,6 +14735,7 @@ void VietnameseIME::LoadShorthandRules() {
     if (shorthand_file_path_.empty()) {
         shorthand_map_.clear();
         selection_shorthand_first_chars_.clear();
+        shorthand_first_chars_.clear();
         shorthand_file_version_.reset();
         return;
     }
@@ -14548,6 +14746,7 @@ void VietnameseIME::LoadShorthandRules() {
     if (!config.enable_shorthand) {
         shorthand_map_.clear();
         selection_shorthand_first_chars_.clear();
+        shorthand_first_chars_.clear();
         shorthand_file_version_ = observed;
         return;
     }
@@ -14557,6 +14756,7 @@ void VietnameseIME::LoadShorthandRules() {
         if (observed && !observed->exists) {
             shorthand_map_.clear();
             selection_shorthand_first_chars_.clear();
+            shorthand_first_chars_.clear();
             shorthand_file_version_ = observed;
         }
         logger::Log(
@@ -14776,79 +14976,6 @@ void VietnameseIME::CommitActiveCompositionFromHook() {
             CommitCompositionSync(context.Get());
         }
     }
-}
-
-bool VietnameseIME::ScheduleTelegramCommittedWordResume(
-    ITfContext* pic, UINT delay_ms) noexcept {
-    if (!pic || delay_ms == 0 ||
-        telegram_boundary_resume_state_.phase !=
-            TelegramBoundaryResumePhase::TimerScheduled ||
-        telegram_boundary_resume_timer_id_ != 0 ||
-        g_telegram_resume_timer.owner != nullptr) {
-        return false;
-    }
-
-    const UINT_PTR timer_id = ::SetTimer(
-        nullptr, 0, delay_ms,
-        TelegramCommittedWordResumeTimerProc);
-    if (timer_id == 0) {
-        return false;
-    }
-
-    AddRef();
-    telegram_boundary_resume_context_ = ComPtr<ITfContext>(pic);
-    telegram_boundary_resume_timer_id_ = timer_id;
-    telegram_boundary_resume_thread_id_ = ::GetCurrentThreadId();
-    g_telegram_resume_timer = {timer_id, this};
-    return true;
-}
-
-bool VietnameseIME::CancelTelegramCommittedWordResumeTimer() noexcept {
-    telegram_synthetic_selection_suppression_.Clear();
-    if (telegram_boundary_resume_timer_id_ == 0) {
-        return false;
-    }
-
-    if (telegram_boundary_resume_thread_id_ != ::GetCurrentThreadId()) {
-        logger::Log(logger::Level::Warning,
-                    L"Telegram resume timer cancel deferred: thread mismatch");
-        return false;
-    }
-
-    const UINT_PTR timer_id = telegram_boundary_resume_timer_id_;
-    ::KillTimer(nullptr, timer_id);
-    telegram_boundary_resume_timer_id_ = 0;
-    telegram_boundary_resume_thread_id_ = 0;
-    if (g_telegram_resume_timer.timer_id == timer_id &&
-        g_telegram_resume_timer.owner == this) {
-        g_telegram_resume_timer = {};
-    }
-    return true;
-}
-
-VOID CALLBACK VietnameseIME::TelegramCommittedWordResumeTimerProc(
-    [[maybe_unused]] HWND hwnd,
-    [[maybe_unused]] UINT message,
-    UINT_PTR timer_id,
-    [[maybe_unused]] DWORD time) {
-    ::KillTimer(nullptr, timer_id);
-
-    const TelegramResumeTimerRegistration registration =
-        g_telegram_resume_timer;
-    if (registration.timer_id != timer_id || !registration.owner) {
-        return;
-    }
-    g_telegram_resume_timer = {};
-
-    VietnameseIME* const ime = registration.owner;
-    ime->telegram_boundary_resume_timer_id_ = 0;
-    ime->telegram_boundary_resume_thread_id_ = 0;
-    ComPtr<ITfContext> context = ime->telegram_boundary_resume_context_;
-    const bool requested = ime->RequestTelegramCommittedWordResume(context.Get());
-    logger::LogFormat(
-        requested ? logger::Level::Info : logger::Level::Warning,
-        L"Telegram resume timer fired: requested=%d", requested ? 1 : 0);
-    ime->Release();
 }
 
 bool VietnameseIME::ScheduleTelegramRawReplay(
@@ -15088,63 +15215,6 @@ VOID CALLBACK VietnameseIME::TelegramRawReplayTimerProc(
     ime->Release();
 }
 
-bool VietnameseIME::RequestTelegramCommittedWordResume(ITfContext* pic) {
-    if (telegram_boundary_resume_state_.phase ==
-        TelegramBoundaryResumePhase::ResumeRequested) {
-        return true;
-    }
-
-    const bool valid = pic &&
-        telegram_boundary_resume_state_.phase ==
-            TelegramBoundaryResumePhase::TimerScheduled &&
-        last_commit_undo_ && last_commit_undo_->is_tsf &&
-        last_commit_undo_->committed_with_ascii_space &&
-        last_commit_undo_->committed_text_range &&
-        last_commit_undo_->method == engine_.GetInputMethod() &&
-        IsTelegramProcess() && !HasActiveComposition() &&
-        IsCommitUndoRestoreWindowValid(
-            GetTickCount64(), last_commit_undo_->committed_tick) &&
-        IsSameComObject(pic, last_commit_undo_->expected_context.Get()) &&
-        IsSameComObject(pic, telegram_boundary_resume_context_.Get());
-    if (!valid || !telegram_boundary_resume_state_.MarkResumeRequested()) {
-        logger::LogFormat(
-            logger::Level::Warning,
-            L"Telegram resume request rejected: valid=%d, phase=%d, entry=%d, active=%d",
-            valid ? 1 : 0,
-            static_cast<int>(telegram_boundary_resume_state_.phase),
-            last_commit_undo_.has_value() ? 1 : 0,
-            HasActiveComposition() ? 1 : 0);
-        if (!HasActiveComposition()) {
-            engine_.SecureClear();
-        }
-        ClearLastCommitUndo();
-        return false;
-    }
-
-    ComPtr<EditSession> session;
-    session.Attach(new (std::nothrow) EditSession(
-        this, pic, EditAction::ResumeTelegramCommittedWord));
-    if (!session) {
-        engine_.SecureClear();
-        ClearLastCommitUndo();
-        return false;
-    }
-
-    HRESULT hrSession = E_FAIL;
-    const HRESULT hrRequest = pic->RequestEditSession(
-        client_id_, session.Get(), TF_ES_ASYNC | TF_ES_READWRITE, &hrSession);
-    const bool requested = SUCCEEDED(hrRequest) && SUCCEEDED(hrSession);
-    logger::LogFormat(
-        requested ? logger::Level::Info : logger::Level::Warning,
-        L"Telegram resume edit session request: request_hr=0x%08X, session_hr=0x%08X, requested=%d",
-        hrRequest, hrSession, requested ? 1 : 0);
-    if (!requested) {
-        engine_.SecureClear();
-        ClearLastCommitUndo();
-    }
-    return requested;
-}
-
 bool VietnameseIME::CancelTelegramNativeSelectionForRealKey(
     ITfContext* pic) {
     const bool valid = pic && telegram_boundary_resume_state_.IsPending() &&
@@ -15226,187 +15296,14 @@ bool VietnameseIME::CollapseTelegramNativeSelection(
     return safe;
 }
 
-bool VietnameseIME::ResumeTelegramCommittedWord(
-    TfEditCookie ec, ITfContext* pic) {
-    const bool preconditions = pic && last_commit_undo_ &&
-        telegram_boundary_resume_state_.phase ==
-            TelegramBoundaryResumePhase::ResumeRequested &&
-        last_commit_undo_->is_tsf &&
-        last_commit_undo_->committed_with_ascii_space &&
-        last_commit_undo_->committed_text_range &&
-        last_commit_undo_->method == engine_.GetInputMethod() &&
-        IsTelegramProcess() && !HasActiveComposition() &&
-        !IsSecureInputContext() &&
-        IsCommitUndoRestoreWindowValid(
-            GetTickCount64(), last_commit_undo_->committed_tick) &&
-        IsSameComObject(pic, last_commit_undo_->expected_context.Get()) &&
-        IsSameComObject(pic, telegram_boundary_resume_context_.Get());
-    if (!preconditions) {
-        logger::LogFormat(
-            logger::Level::Warning,
-            L"Telegram resume verification failed: stage=1, entry=%d, phase=%d, active=%d",
-            last_commit_undo_.has_value() ? 1 : 0,
-            static_cast<int>(telegram_boundary_resume_state_.phase),
-            HasActiveComposition() ? 1 : 0);
-        if (!HasActiveComposition()) {
-            engine_.SecureClear();
-        }
-        ClearLastCommitUndo();
-        return false;
-    }
-
-    const size_t display_length = last_commit_undo_->display_text.length();
-    const size_t raw_length = last_commit_undo_->raw_keys.length();
-
-    TF_SELECTION current_selection{};
-    ULONG selection_fetched = 0;
-    const HRESULT hrSelection = pic->GetSelection(
-        ec, TF_DEFAULT_SELECTION, 1, &current_selection, &selection_fetched);
-    ComPtr<ITfRange> transaction_range;
-    if (current_selection.range) {
-        transaction_range.Attach(current_selection.range);
-    }
-
-    BOOL selection_empty = TRUE;
-    const HRESULT hrEmpty = transaction_range
-        ? transaction_range->IsEmpty(ec, &selection_empty)
-        : E_POINTER;
-    const bool selection_ready_empty = SUCCEEDED(hrSelection) &&
-        selection_fetched == 1 && transaction_range &&
-        SUCCEEDED(hrEmpty) && selection_empty;
-    const bool selection_nonempty = SUCCEEDED(hrSelection) &&
-        selection_fetched == 1 && transaction_range &&
-        SUCCEEDED(hrEmpty) && !selection_empty;
-    if (selection_nonempty) {
-        telegram_synthetic_selection_suppression_.Clear();
-    }
-
-    HRESULT hrRead = E_FAIL;
-    ULONG selected_fetched = 0;
-    std::wstring selected_text;
-    if (selection_nonempty &&
-        display_length <= core::kMaxRawKeysPerComposition &&
-        display_length < static_cast<size_t>((std::numeric_limits<ULONG>::max)())) {
-        selected_text.assign(display_length + 1, L'\0');
-        hrRead = transaction_range->GetText(
-            ec, 0, selected_text.data(),
-            static_cast<ULONG>(selected_text.size()), &selected_fetched);
-    }
-    const bool selection_matches = SUCCEEDED(hrRead) &&
-        IsVerifiedTelegramNativeSelection(
-            std::wstring_view(selected_text.data(), selected_fetched),
-            last_commit_undo_->display_text, selection_nonempty,
-            core::kMaxRawKeysPerComposition);
-
-    engine_.Clear();
-    if (selection_matches) {
-        ReplayCommittedWord(*last_commit_undo_);
-    }
-    std::wstring resume_display = engine_.GetDisplayString();
-    const bool replay_matches = selection_matches &&
-        (resume_display == last_commit_undo_->display_text ||
-         (!last_commit_undo_->original_text.empty() &&
-          resume_display == last_commit_undo_->original_text));
-    const bool verification_succeeded = replay_matches &&
-        telegram_boundary_resume_state_.MarkSelectionVerified();
-
-    logger::LogFormat(
-        verification_succeeded ? logger::Level::Info : logger::Level::Warning,
-        L"Telegram native selection verification: selection_hr=0x%08X, fetched=%u, "
-        L"empty_hr=0x%08X, empty=%d, read_hr=0x%08X, text_fetched=%u, "
-        L"selection_match=%d, replay_match=%d, phase=%d, display_len=%zu, raw_len=%zu",
-        hrSelection, selection_fetched, hrEmpty, selection_empty ? 1 : 0,
-        hrRead, selected_fetched, selection_matches ? 1 : 0,
-        replay_matches ? 1 : 0,
-        static_cast<int>(telegram_boundary_resume_state_.phase),
-        display_length, raw_length);
-
-    if (!verification_succeeded && selection_ready_empty) {
-        const ULONGLONG now = GetTickCount64();
-        const unsigned probe_attempt =
-            telegram_boundary_resume_state_.selection_probe_attempts;
-        const ULONGLONG elapsed_ms =
-            now >= telegram_boundary_resume_state_.started_tick
-                ? now - telegram_boundary_resume_state_.started_tick
-                : (std::numeric_limits<ULONGLONG>::max)();
-        const bool retry_state =
-            telegram_boundary_resume_state_.MarkSelectionRetryScheduled(now);
-        const bool rescheduled = retry_state &&
-            ScheduleTelegramCommittedWordResume(
-                pic, kTelegramSelectionRetryDelayMs);
-        logger::LogFormat(
-            rescheduled ? logger::Level::Info : logger::Level::Warning,
-            L"Telegram native selection readiness: empty=1, attempt=%u, elapsed_ms=%llu, retry_state=%d, rescheduled=%d",
-            probe_attempt, elapsed_ms,
-            retry_state ? 1 : 0, rescheduled ? 1 : 0);
-        SecureEraseString(selected_text);
-        SecureEraseString(resume_display);
-        engine_.SecureClear();
-        if (rescheduled) {
-            return false;
-        }
-
-        const bool collapsed = CollapseTelegramNativeSelection(ec, pic);
-        logger::LogFormat(
-            collapsed ? logger::Level::Info : logger::Level::Warning,
-            L"Telegram native selection readiness exhausted: collapsed=%d, attempt=%u",
-            collapsed ? 1 : 0, probe_attempt);
-        ClearLastCommitUndo();
-        return false;
-    }
-
-    if (!verification_succeeded) {
-        const bool collapse_sent = selection_nonempty &&
-            SendTelegramSelectionCollapseRight();
-        logger::LogFormat(
-            logger::Level::Warning,
-            L"Telegram native selection rejected: nonempty=%d, collapse_sent=%d",
-            selection_nonempty ? 1 : 0, collapse_sent ? 1 : 0);
-        SecureEraseString(selected_text);
-        SecureEraseString(resume_display);
-        engine_.SecureClear();
-        ClearLastCommitUndo();
-        return false;
-    }
-
-    const bool caps_lock_on =
-        (::GetKeyState(VK_CAPITAL) & 0x0001) != 0;
-    auto replay_plan = BuildTelegramRawReplayPlan(
-        last_commit_undo_->raw_keys, caps_lock_on,
-        core::kMaxRawKeysPerComposition,
-        ReplayDigitsNeedShift(caps_lock_on));
-    const bool replay_scheduled = replay_plan &&
-        ScheduleTelegramRawReplay(
-            pic, std::move(*replay_plan), caps_lock_on);
-
-    logger::LogFormat(
-        replay_scheduled ? logger::Level::Info : logger::Level::Warning,
-        L"Telegram verified selection raw replay: scheduled=%d, display_len=%zu, raw_len=%zu, caps=%d",
-        replay_scheduled ? 1 : 0, display_length, raw_length,
-        caps_lock_on ? 1 : 0);
-
-    SecureEraseString(selected_text);
-    SecureEraseString(resume_display);
-    engine_.SecureClear();
-    if (!replay_scheduled) {
-        SendTelegramSelectionCollapseRight();
-    }
-    ClearLastCommitUndo();
-    return replay_scheduled;
-}
-
 void VietnameseIME::ClearLastCommitUndo() noexcept {
-    const bool release_timer_reference =
-        CancelTelegramCommittedWordResumeTimer();
+    telegram_synthetic_selection_suppression_.Clear();
     telegram_boundary_resume_state_.Cancel();
     telegram_boundary_resume_context_.Reset();
     if (last_commit_undo_) {
         SecureClearCommitUndoEntry(*last_commit_undo_);
     }
     last_commit_undo_.reset();
-    if (release_timer_reference) {
-        Release();
-    }
 }
 
 void VietnameseIME::ReplayCommittedWord(const CommitUndoEntry& entry) {
@@ -15584,7 +15481,7 @@ bool VietnameseIME::TrySmartUndoLastCommittedCorrectionDirectInline(
         return false;
     }
 
-    if (ClassNameEquals(hwnd, L"Scintilla")) {
+    if (IsOwnScintillaWindow(hwnd)) {
         constexpr LRESULT SCI_GETSELECTIONSTART = 2143;
         constexpr LRESULT SCI_GETSELECTIONEND = 2145;
         constexpr LRESULT SCI_SETSEL = 2160;
@@ -15770,8 +15667,12 @@ void VietnameseIME::CaptureCommitUndo(
         &fetched_chars);
     std::wstring display(buf.data(), fetched_chars);
     if (!display_override.empty() && display != display_override) {
+        // Changed after the transform - capitalised at a sentence start, say.
+        // Nothing is captured for this word, and the entry for the word before
+        // it no longer describes the last word committed either.
         SecureEraseString(display);
         SecureEraseVector(buf);
+        ClearLastCommitUndo();
         return;
     }
     std::wstring raw = engine_.GetRawString();
@@ -16865,7 +16766,7 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
         return false;
     }
 
-    if (ClassNameEquals(hwnd, L"Scintilla")) {
+    if (IsOwnScintillaWindow(hwnd)) {
         constexpr LRESULT SCI_GETSELECTIONSTART = 2143;
         constexpr LRESULT SCI_GETSELECTIONEND = 2145;
         constexpr LRESULT SCI_SETSEL = 2160;
@@ -17106,21 +17007,13 @@ bool VietnameseIME::TryProcessDirectCommitEsc(ITfContext* pic) {
     HWND hwnd = GetBestFocusWindow();
     if (hwnd) {
         if (IsNotepadPlusPlusDirectInlineFocused()) {
-            engine_.SecureClear();
-            for (size_t i = 0; i < display_str.length(); ++i) {
-                ProcessNotepadPlusPlusDirectBackspace();
-            }
-            for (wchar_t ch : raw_keys) {
-                ProcessNotepadPlusPlusDirectChar(ch);
-            }
+            // See ReplaceDirectInlineWordWithKeys. The word ends as its keys,
+            // as Esc ends a composition.
+            (void)ReplaceDirectInlineWordWithKeys(hwnd, raw_keys);
             ResetDirectInlineState();
         } else if (IsDirectCommitApp()) {
-            engine_.SecureClear();
-            for (size_t i = 0; i < display_str.length(); ++i) {
-                ProcessExplorerEditBackspace();
-            }
-            for (wchar_t ch : raw_keys) {
-                ProcessExplorerEditChar(ch);
+            if (IsExplorerWin32EditFocused()) {
+                (void)ReplaceDirectInlineWordWithKeys(hwnd, raw_keys);
             }
             ResetDirectInlineState();
         } else if (IsFakeBackspaceApp()) {
@@ -17283,7 +17176,7 @@ bool VietnameseIME::DirectInlineCommitCaretIntact() {
         return false;
     }
     size_t caret = 0;
-    if (ClassNameEquals(hwnd, L"Scintilla")) {
+    if (IsOwnScintillaWindow(hwnd)) {
         constexpr UINT SCI_GETSELECTIONSTART = 2143;
         constexpr UINT SCI_GETSELECTIONEND = 2145;
         const LRESULT start = ::SendMessageW(hwnd, SCI_GETSELECTIONSTART, 0, 0);

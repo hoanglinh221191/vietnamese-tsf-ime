@@ -471,6 +471,12 @@ struct SyntheticEditEchoState {
             return true;
         }
         if (!Matches(virtual_key, now)) {
+            // A key the user pressed. Its own second report, from the other
+            // sink, must not be taken for the trailing report of the echo
+            // before it: in MuMu and IntelliJ a real Backspace within 40 ms of
+            // an echo passed one sink as real and was then swallowed by the
+            // other, so the host deleted a letter the engine still held.
+            has_last_consumed = false;
             return false;
         }
         if (const size_t at = FindNativeKey(virtual_key);

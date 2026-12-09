@@ -196,6 +196,30 @@ size_t BuildAltReleaseInputs(
 // Sends BuildAltReleaseInputs.
 void SendAltRelease(bool right_alt);
 
+// The releases owed after SendInput inserted only the first `sent` of
+// `records`: one key-up for every key pressed among them and not released
+// among them, newest first, each key once. SendInput stops at the first event
+// it cannot insert, so a burst can stop between a press and its release - or
+// after Shift went down for a selection - and the host then reads every key
+// after it with that key still held. The releases are copies of the presses,
+// so a unicode release carries its character: the caller zeroes `out`.
+size_t BuildReleaseOfHalfSentKeys(
+    const INPUT* records,
+    size_t sent,
+    INPUT* out,
+    size_t capacity) noexcept;
+
+// Sends BuildReleaseOfHalfSentKeys. Nothing when every press went out with
+// its release.
+void ReleaseHalfSentKeys(const INPUT* records, size_t sent) noexcept;
+
+// How much of a synthetic edit reached the host, counted as the echo guard
+// counts it: Backspace presses, and presses of the replacement text.
+struct EditDelivery {
+    size_t backspaces = 0;
+    size_t chars = 0;
+};
+
 // Dispatches `backspace_count` Backspace presses followed by `chars` in ONE
 // SendInput call. Windows inserts the events of a single SendInput array
 // serially and never intersperses them with the user's real keystrokes, so a
@@ -208,13 +232,16 @@ bool SendSyntheticEditBatch(
     bool is_direct_post = false,
     bool prefer_selection_replace = false);
 
-// The same, saying whether none, part or all of the edit went out.
+// The same, saying whether none, part or all of the edit went out. With
+// `delivery`, what went out is added to it. A key left pressed by a partial
+// send is released before this returns.
 EditDispatchOutcome DispatchSyntheticEdit(
     size_t backspace_count,
     std::wstring_view chars,
     HWND target_hwnd = nullptr,
     bool is_direct_post = false,
-    bool prefer_selection_replace = false);
+    bool prefer_selection_replace = false,
+    EditDelivery* delivery = nullptr);
 
 // Notified immediately before a synthetic edit reaches the host, so the caller
 // can arm its echo guard before any injected key can be routed back into the

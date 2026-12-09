@@ -627,6 +627,7 @@ private:
     bool ProcessWin32EditDirectCommitChar(HWND hwnd, wchar_t ch);
     bool ProcessScintillaDirectChar(HWND hwnd, wchar_t ch);
     bool ProcessScintillaDirectBackspace(HWND hwnd);
+    bool ReplaceDirectInlineWordWithKeys(HWND hwnd, const std::wstring& keys);
     bool ProcessScintillaDirectCommitChar(HWND hwnd, wchar_t ch);
     bool ProcessExplorerEditChar(wchar_t ch);
     bool ProcessExplorerEditBackspace();
@@ -1107,6 +1108,24 @@ private:
         ComPtr<ITfRange> committed_range;
     };
 
+    // What the engine held for a word whose commit had to be queued rather
+    // than run at once. By the time the queued session runs, a focus change
+    // may have cleared the engine; the word is then judged from this, as it
+    // would have been had the host granted the lock straight away.
+    struct QueuedCommitInput {
+        std::wstring raw;
+        std::wstring pre_speller;
+        std::wstring display;
+        QueuedCommitInput() = default;
+        QueuedCommitInput(const QueuedCommitInput&) = delete;
+        QueuedCommitInput& operator=(const QueuedCommitInput&) = delete;
+        ~QueuedCommitInput() {
+            core::ZeroText(raw);
+            core::ZeroText(pre_speller);
+            core::ZeroText(display);
+        }
+    };
+
     enum class ShorthandCaretTransactionResult {
         Prepared,
         Applied,
@@ -1116,7 +1135,8 @@ private:
 
     AppliedCompositionTransform ApplyCompositionCommitTransforms(
         TfEditCookie ec, ITfContext* pic, wchar_t delimiter,
-        bool allow_cursor = true);
+        bool allow_cursor = true,
+        const QueuedCommitInput* queued = nullptr);
     DirectCommitTransformDecision BuildDirectCommitTransformDecision(
         std::wstring_view raw_token,
         std::wstring_view display_token,
@@ -1161,17 +1181,10 @@ private:
     bool TryRestoreLastCommittedRaw(
         TfEditCookie ec, ITfContext* pic, bool from_backspace,
         bool as_typed = false);
-    bool ResumeTelegramCommittedWord(TfEditCookie ec, ITfContext* pic);
     bool CollapseTelegramNativeSelection(TfEditCookie ec, ITfContext* pic);
     bool CancelTelegramNativeSelectionForRealKey(ITfContext* pic);
-    bool RequestTelegramCommittedWordResume(ITfContext* pic);
     UINT SendTelegramBoundarySelectionSequence() noexcept;
     bool SendTelegramSelectionCollapseRight() noexcept;
-    bool ScheduleTelegramCommittedWordResume(
-        ITfContext* pic, UINT delay_ms) noexcept;
-    bool CancelTelegramCommittedWordResumeTimer() noexcept;
-    static VOID CALLBACK TelegramCommittedWordResumeTimerProc(
-        HWND hwnd, UINT message, UINT_PTR timer_id, DWORD time);
     bool ScheduleTelegramRawReplay(
         ITfContext* pic, std::vector<TelegramRawReplayKey>&& plan,
         bool caps_lock_on) noexcept;
@@ -1287,8 +1300,6 @@ private:
     // 0xDEADC0DE marker (see SyntheticEditEchoState).
     SyntheticEditEchoState synthetic_edit_echo_;
     ComPtr<ITfContext> telegram_boundary_resume_context_;
-    UINT_PTR telegram_boundary_resume_timer_id_ = 0;
-    DWORD telegram_boundary_resume_thread_id_ = 0;
     bool telegram_swallow_real_keydown_ = false;
     TelegramRawReplayState telegram_raw_replay_state_;
     std::vector<TelegramRawReplayKey> telegram_raw_replay_plan_;
