@@ -8426,6 +8426,41 @@ bool VietnameseIME::EnsureInputScopeForKey(
     return EnsureInputScopeCheckedForTextKey(pic);
 }
 
+// Where an application or Windows may ask, through ITfFnReconversion, for a
+// word to be reopened as a composition: only where Neokey types with an
+// ordinary TSF composition, so the next key carries on with it as it would
+// with a word typed there. Elsewhere a composition is not how the word goes
+// on: Neokey types with synthetic keys (CorelDRAW, Photoshop, MuMu and the
+// other emulators, IntelliJ, VS Code, consoles), writes into the control
+// itself (Notepad++, Explorer's rename box, a direct app in the list), goes
+// inline through Word's and PowerPoint's own ranges, or keeps state of its own
+// for the host that a word opened from outside would not match (Excel,
+// Inkscape, Telegram). The request is declined there.
+bool VietnameseIME::ExternalReconversionAllowedInHost() {
+    if (typing_mode_ != 0 ||
+        IsBuiltInNativeBypassProcess(GetFocusedProcessName())) {
+        return false;
+    }
+    DirectAppMode mode = DirectAppMode::Inline;
+    if (IsCustomDirectApp(&mode) && mode != DirectAppMode::Composition) {
+        return false;
+    }
+    return !IsFakeBackspaceApp() && !IsInkscapeApp() && !IsExcelApp() &&
+           !IsWordTsfInlineApp() && !IsTelegramProcess();
+}
+
+bool VietnameseIME::ExternalReconversionAllowed(ITfContext* pic) {
+    if (!pic || !ExternalReconversionAllowedInHost() ||
+        IsCurrentAppBlocked(pic) || IsTransitoryContext(pic) ||
+        IsNotepadPlusPlusDirectInlineFocused() || IsDirectCommitApp()) {
+        logger::Log(logger::Level::Info,
+                    L"External reconversion declined: this host is not typed "
+                    L"with an ordinary composition");
+        return false;
+    }
+    return GetExplorerFocusKind(pic) != ExplorerFocusKind::NativeSurface;
+}
+
 bool VietnameseIME::EnsureInputScopeForReconversion(ITfContext* pic) {
     if (!pic) return false;
     // A function-provider caller can retain a range from another document.
@@ -13922,13 +13957,20 @@ STDMETHODIMP VietnameseIME::GetDescription(BSTR* pbstrDesc) {
     return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
 }
 
+// rguid is the function group, which TSF reserves: GUID_NULL. The interface
+// asked for is riid. This used to take the interface's IID as the group and
+// refuse GUID_NULL as an invalid argument, so nothing could get the function.
 STDMETHODIMP VietnameseIME::GetFunction(REFGUID rguid, REFIID riid, IUnknown** ppunk) {
     if (!ppunk) return E_INVALIDARG;
     *ppunk = nullptr;
-    if (rguid == IID_ITfFnReconversion) {
-        return QueryInterface(riid, reinterpret_cast<void**>(ppunk));
+    if (rguid != GUID_NULL ||
+        (riid != IID_ITfFnReconversion && riid != IID_ITfFunction)) {
+        return E_NOINTERFACE;
     }
-    return E_INVALIDARG;
+    if (!ExternalReconversionAllowedInHost()) {
+        return E_NOINTERFACE;
+    }
+    return QueryInterface(riid, reinterpret_cast<void**>(ppunk));
 }
 
 // ITfFunction methods (base of ITfFnReconversion)
@@ -13946,6 +13988,7 @@ STDMETHODIMP VietnameseIME::QueryRange(ITfRange* pRange, ITfRange** ppNewRange, 
     ComPtr<ITfContext> context;
     HRESULT hr = pRange->GetContext(context.GetAddressOf());
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_FAIL;
+    if (!ExternalReconversionAllowed(context.Get())) return S_OK;
     if (!EnsureInputScopeForReconversion(context.Get())) return S_OK;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::QueryReconversionRange, 0, pRange));
@@ -13967,6 +14010,7 @@ STDMETHODIMP VietnameseIME::GetReconversion(ITfRange* pRange, ITfCandidateList**
     ComPtr<ITfContext> context;
     HRESULT hr = pRange->GetContext(context.GetAddressOf());
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_FAIL;
+    if (!ExternalReconversionAllowed(context.Get())) return E_FAIL;
     if (!EnsureInputScopeForReconversion(context.Get())) return E_FAIL;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::ReadReconversionText, 0, pRange));
@@ -13984,6 +14028,7 @@ STDMETHODIMP VietnameseIME::Reconvert(ITfRange* pRange) {
     ComPtr<ITfContext> context;
     HRESULT hr = pRange->GetContext(context.GetAddressOf());
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_FAIL;
+    if (!ExternalReconversionAllowed(context.Get())) return E_FAIL;
     if (!EnsureInputScopeForReconversion(context.Get())) return E_INVALIDARG;
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(this, context.Get(), EditAction::StartReconversion, 0, pRange));

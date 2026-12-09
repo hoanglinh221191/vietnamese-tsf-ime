@@ -1256,6 +1256,69 @@ void TestQueuedCommitKeepsKeys() {
            "queued commit: the queued session still ends the composition");
 }
 
+// An application asks the function provider for ITfFnReconversion the way TSF
+// documents it: group GUID_NULL, the interface's own IID. The IID used to be a
+// made-up one and the group had to be that IID, so no caller ever got it.
+void TestExternalReconversionReachable() {
+    fixture::Reset();
+    constexpr IID kSdkFnReconversion = {
+        0x4cea93c0, 0x0a58, 0x11d3, {0x8d, 0xf0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5}};
+    Expect(IID_ITfFnReconversion == kSdkFnReconversion,
+           "reconversion: ITfFnReconversion is the SDK's interface");
+    Context context;
+    ImeOwner ime;
+    IUnknown* function = nullptr;
+    Expect(SUCCEEDED(ime->GetFunction(GUID_NULL, IID_ITfFnReconversion, &function)) &&
+               function != nullptr,
+           "reconversion: GetFunction(GUID_NULL, ITfFnReconversion) hands it out");
+    if (function) function->Release();
+    function = nullptr;
+    Expect(ime->GetFunction(IID_ITfFnReconversion, IID_ITfFnReconversion, &function) ==
+                   E_NOINTERFACE && !function &&
+               ime->GetFunction(GUID_NULL, IID_ITfCandidateList, &function) ==
+                   E_NOINTERFACE && !function,
+           "reconversion: any other group or interface is not offered");
+    ITfFnReconversion* reconversion = nullptr;
+    Expect(SUCCEEDED(ime->QueryInterface(IID_ITfFnReconversion,
+                                         reinterpret_cast<void**>(&reconversion))) &&
+               reconversion != nullptr,
+           "reconversion: QueryInterface answers the SDK's IID");
+    if (reconversion) reconversion->Release();
+}
+
+// Only where Neokey types with an ordinary composition. In an app typed with
+// synthetic keys or written into directly, the request is declined before the
+// document is read.
+void TestExternalReconversionLimitedToCompositionHosts() {
+    for (const wchar_t* name : {L"coreldrw.exe", L"inkscape.exe",
+                                L"mumuplayer.exe", L"idea64.exe",
+                                L"excel.exe", L"winword.exe"}) {
+        fixture::Reset();
+        fixture::process_name = name;
+        Context context;
+        Document focused(context);
+        ThreadManager manager;
+        manager.focused_document = &focused;
+        ImeOwner ime;
+        ime->thread_mgr_ = vn_ime::ComPtr<ITfThreadMgr>(&manager);
+        IUnknown* function = nullptr;
+        BOOL convertible = TRUE;
+        ITfRange* output = nullptr;
+        const unsigned reads = context.reads;
+        const bool declined =
+            ime->GetFunction(GUID_NULL, IID_ITfFnReconversion, &function) ==
+                E_NOINTERFACE && !function &&
+            SUCCEEDED(ime->QueryRange(&context.range, &output, &convertible)) &&
+            !convertible && !output &&
+            FAILED(ime->Reconvert(&context.range)) && context.reads == reads;
+        Expect(declined, "reconversion: declined in an app not typed with a composition");
+        if (!declined) {
+            std::printf("    (in %ls)\n", name);
+        }
+        ime->thread_mgr_.Reset();
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1282,6 +1345,8 @@ int main() {
     TestEndCompositionFailureKeepsWord();
     TestKeysWithoutContextPassThrough();
     TestQueuedCommitKeepsKeys();
+    TestExternalReconversionReachable();
+    TestExternalReconversionLimitedToCompositionHosts();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

@@ -2,6 +2,11 @@
 
 #include <windows.h>
 #include <msctf.h>
+// ITfFnReconversion and the candidate-list interfaces it returns. They used to
+// be declared here by hand, as a fallback for headers without them, and the
+// hand-written IID of ITfFnReconversion was not the real one: no caller could
+// ever reach Neokey's reconversion. The SDK's own declarations are used now.
+#include <ctffunc.h>
 #include <atomic>
 #include <optional>
 #include <unordered_map>
@@ -23,204 +28,6 @@
 #include "fake_backspace_handler.hpp"
 #include "auto_capitalize_context.hpp"
 #include "automatic_profile_restore.hpp"
-
-// Define ITfTextInputProcessorEx manually as it might be missing in some MinGW headers
-#ifndef __ITfTextInputProcessorEx_INTERFACE_DEFINED__
-#define __ITfTextInputProcessorEx_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfTextInputProcessorEx = {
-    0x191d9630, 0xa2a4, 0x11e0, { 0xba, 0xad, 0x00, 0x21, 0x8a, 0x29, 0x6d, 0x22 }
-};
-
-MIDL_INTERFACE("191d9630-a2a4-11e0-baad-00218a296d22")
-ITfTextInputProcessorEx : public ITfTextInputProcessor
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE ActivateEx( 
-        ITfThreadMgr *ptm,
-        TfClientId tid,
-        DWORD dwFlags) = 0;
-};
-
-#endif
-
-// Define ITfDisplayAttributeProvider manually if missing in MinGW headers
-#ifndef __ITfDisplayAttributeProvider_INTERFACE_DEFINED__
-#define __ITfDisplayAttributeProvider_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfDisplayAttributeProvider = {
-    0xfee47777, 0x163c, 0x4769, { 0x99, 0x6a, 0x6e, 0x9c, 0x50, 0xad, 0x8f, 0x54 }
-};
-
-MIDL_INTERFACE("fee47777-163c-4769-996a-6e9c50ad8f54")
-ITfDisplayAttributeProvider : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE EnumDisplayAttributeInfo( 
-        IEnumTfDisplayAttributeInfo **ppEnum) = 0;
-        
-    virtual HRESULT STDMETHODCALLTYPE GetDisplayAttributeInfo( 
-        REFGUID guid,
-        ITfDisplayAttributeInfo **ppInfo) = 0;
-};
-
-#endif
-
-#ifndef __ITfFunction_INTERFACE_DEFINED__
-#define __ITfFunction_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfFunction = {
-    0xe4b24c9c, 0x09d1, 0x4dbd, { 0x96, 0xe5, 0x35, 0x79, 0x7f, 0x90, 0x4b, 0x61 }
-};
-
-MIDL_INTERFACE("e4b24c9c-09d1-4dbd-96e5-35797f904b61")
-ITfFunction : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE GetDisplayName(BSTR *pbstrName) = 0;
-};
-
-#endif
-
-#ifndef __ITfCandidateString_INTERFACE_DEFINED__
-#define __ITfCandidateString_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfCandidateString = {
-    0x581f317e, 0xfd9d, 0x443f, { 0xb9, 0x72, 0xed, 0x00, 0x46, 0x7c, 0x5d, 0x40 }
-};
-
-MIDL_INTERFACE("581f317e-fd9d-443f-b972-ed00467c5d40")
-ITfCandidateString : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE GetString(BSTR *pbstr) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetIndex(ULONG *pnIndex) = 0;
-};
-
-#endif
-
-#ifndef __IEnumTfCandidates_INTERFACE_DEFINED__
-#define __IEnumTfCandidates_INTERFACE_DEFINED__
-
-inline constexpr IID IID_IEnumTfCandidates = {
-    0xdefb1926, 0x6c80, 0x4ce8, { 0x87, 0xd4, 0xd6, 0xb7, 0x2b, 0x81, 0x2b, 0xde }
-};
-
-MIDL_INTERFACE("defb1926-6c80-4ce8-87d4-d6b72b812bde")
-IEnumTfCandidates : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE Clone(IEnumTfCandidates **ppEnum) = 0;
-    virtual HRESULT STDMETHODCALLTYPE Next(ULONG ulCount, ITfCandidateString **ppCand, ULONG *pcFetched) = 0;
-    virtual HRESULT STDMETHODCALLTYPE Reset() = 0;
-    virtual HRESULT STDMETHODCALLTYPE Skip(ULONG ulCount) = 0;
-};
-
-#endif
-
-#ifndef __ITfCandidateList_INTERFACE_DEFINED__
-#define __ITfCandidateList_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfCandidateList = {
-    0xa3ad50fb, 0x9bdb, 0x49e3, { 0xa8, 0x43, 0x6c, 0x76, 0x52, 0x0f, 0xbf, 0x5d }
-};
-
-struct ITfCandidateString;
-struct IEnumTfCandidates;
-
-MIDL_INTERFACE("a3ad50fb-9bdb-49e3-a843-6c76520fbf5d")
-ITfCandidateList : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE EnumCandidates(IEnumTfCandidates **ppEnum) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetCandidate(ULONG nIndex, ITfCandidateString **ppCand) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetCandidateNum(ULONG *pnCnt) = 0;
-    
-    typedef enum {
-        CAND_FINALIZED = 0x0,
-        CAND_SELECTED  = 0x1,
-        CAND_CANCELED  = 0x2,
-    } TfCandidateResult;
-
-    virtual HRESULT STDMETHODCALLTYPE SetResult(ULONG nIndex, TfCandidateResult imcr) = 0;
-};
-
-#endif
-
-#ifndef __ITfFnReconversion_INTERFACE_DEFINED__
-#define __ITfFnReconversion_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfFnReconversion = {
-    0x4ea48a35, 0x6085, 0x4285, { 0xa1, 0x3c, 0x07, 0x02, 0x93, 0x1d, 0x38, 0x0b }
-};
-
-MIDL_INTERFACE("4ea48a35-6085-4285-a13c-0702931d380b")
-ITfFnReconversion : public ITfFunction
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE QueryRange(
-        ITfRange *pRange,
-        ITfRange **ppNewRange,
-        BOOL *pfConvertible) = 0;
-        
-    virtual HRESULT STDMETHODCALLTYPE GetReconversion(
-        ITfRange *pRange,
-        ITfCandidateList **ppCandList) = 0;
-        
-    virtual HRESULT STDMETHODCALLTYPE Reconvert(
-        ITfRange *pRange) = 0;
-};
-
-#endif
-
-#ifndef __ITfSourceSingle_INTERFACE_DEFINED__
-#define __ITfSourceSingle_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfSourceSingle = {
-    0x4e6350d1, 0xa74b, 0x11d2, { 0x8b, 0x10, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5 }
-};
-
-MIDL_INTERFACE("4e6350d1-a74b-11d2-8b10-00105a2799b5")
-ITfSourceSingle : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE AdviseSingleSink(
-        TfClientId tid,
-        REFIID riid,
-        IUnknown *punk) = 0;
-        
-    virtual HRESULT STDMETHODCALLTYPE UnadviseSingleSink(
-        TfClientId tid,
-        REFIID riid) = 0;
-};
-
-#endif
-
-#ifndef __ITfFunctionProvider_INTERFACE_DEFINED__
-#define __ITfFunctionProvider_INTERFACE_DEFINED__
-
-inline constexpr IID IID_ITfFunctionProvider = {
-    0x101d8641, 0x6011, 0x11d2, { 0x83, 0xc0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5 }
-};
-
-MIDL_INTERFACE("101d8641-6011-11d2-83c0-00105a2799b5")
-ITfFunctionProvider : public IUnknown
-{
-public:
-    virtual HRESULT STDMETHODCALLTYPE GetType(
-        GUID *pguid) = 0;
-        
-    virtual HRESULT STDMETHODCALLTYPE GetDescription(
-        BSTR *pbstrDesc) = 0;
-        
-    virtual HRESULT STDMETHODCALLTYPE GetFunction(
-        REFGUID rguid,
-        REFIID riid,
-        IUnknown **ppunk) = 0;
-};
-
-#endif
-
 
 namespace vn_ime {
 
@@ -564,6 +371,8 @@ private:
     bool ResolveInputScopeWithoutRead(ITfContext* pic);
     bool EnsureInputScopeForKey(ITfContext* pic, WPARAM key, bool test_sink);
     bool EnsureInputScopeForReconversion(ITfContext* pic);
+    bool ExternalReconversionAllowedInHost();
+    bool ExternalReconversionAllowed(ITfContext* pic);
     bool IsExcelApp() const;
     // A text box that suggests as it is typed into: Office's NetUI boxes, the
     // font box among them. See core::DecideCompletingBoxKey.
