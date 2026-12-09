@@ -4262,6 +4262,13 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         excel_edit_entry_pending_backspaces_ == 0) {
         SettleExcelEditEntryResume(pic);
     }
+    // A letter that overtook the Backspaces still erasing the host's first
+    // characters joins the word they will put back; OnKeyDown adds it. See
+    // HoldKeyBehindExcelEditEntryErase.
+    if (ExcelEditEntryKeyToHold(wParam, lParam) != 0) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
 
     LogKeyboardLayoutIfChanged();
     CheckAndReloadConfig();
@@ -4346,6 +4353,8 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         if (active_composition_) {
             logger::Log(logger::Level::Info, L"OnTestKeyDown: Shortcut modifier detected, committing active composition");
             CommitCompositionSync(pic);
+        } else {
+            EndDirectInlineWordForShortcut(wParam, L"OnTestKeyDown");
         }
         *pfEaten = FALSE;
         return S_OK;
@@ -4423,22 +4432,7 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
                 if (hwnd) {
                     wchar_t title[512] = {0};
                     if (::GetWindowTextW(hwnd, title, 511) > 0) {
-                        std::wstring title_str(title);
-                        for (wchar_t& c : title_str) {
-                            if (c >= L'A' && c <= L'Z') {
-                                c = c - L'A' + L'a';
-                            }
-                        }
-                        if (title_str.find(L"vim") != std::wstring::npos ||
-                            title_str.find(L"vi") != std::wstring::npos ||
-                            title_str.find(L"ssh") != std::wstring::npos ||
-                            title_str.find(L"nano") != std::wstring::npos ||
-                            title_str.find(L"tmux") != std::wstring::npos ||
-                            title_str.find(L"emacs") != std::wstring::npos ||
-                            title_str.find(L"wsl") != std::wstring::npos ||
-                            title_str.find(L"bash") != std::wstring::npos) {
-                            is_vim_or_ssh = true;
-                        }
+                        is_vim_or_ssh = ConsoleTitleNamesEscapeProgram(title);
                     }
                 }
                 
@@ -4733,6 +4727,12 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
         excel_edit_entry_pending_backspaces_ == 0) {
         SettleExcelEditEntryResume(pic);
     }
+    // See OnTestKeyDown.
+    if (const wchar_t held = ExcelEditEntryKeyToHold(wParam, lParam)) {
+        HoldKeyBehindExcelEditEntryErase(held);
+        *pfEaten = TRUE;
+        return S_OK;
+    }
 
     LogKeyboardLayoutIfChanged();
     CheckAndReloadConfig();
@@ -4804,6 +4804,8 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
         if (active_composition_) {
             logger::Log(logger::Level::Info, L"OnKeyDown: Shortcut modifier detected, committing active composition");
             CommitCompositionSync(pic);
+        } else {
+            EndDirectInlineWordForShortcut(wParam, L"OnKeyDown");
         }
         *pfEaten = FALSE;
         return S_OK;
@@ -4836,22 +4838,7 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
                 if (hwnd) {
                     wchar_t title[512] = {0};
                     if (::GetWindowTextW(hwnd, title, 511) > 0) {
-                        std::wstring title_str(title);
-                        for (wchar_t& c : title_str) {
-                            if (c >= L'A' && c <= L'Z') {
-                                c = c - L'A' + L'a';
-                            }
-                        }
-                        if (title_str.find(L"vim") != std::wstring::npos ||
-                            title_str.find(L"vi") != std::wstring::npos ||
-                            title_str.find(L"ssh") != std::wstring::npos ||
-                            title_str.find(L"nano") != std::wstring::npos ||
-                            title_str.find(L"tmux") != std::wstring::npos ||
-                            title_str.find(L"emacs") != std::wstring::npos ||
-                            title_str.find(L"wsl") != std::wstring::npos ||
-                            title_str.find(L"bash") != std::wstring::npos) {
-                            is_vim_or_ssh = true;
-                        }
+                        is_vim_or_ssh = ConsoleTitleNamesEscapeProgram(title);
                     }
                 }
                 
@@ -7062,6 +7049,62 @@ void VietnameseIME::NoteExcelEditEntryBackspaceEcho(WPARAM wParam) noexcept {
                 L"Excel edit-entry resume: last Backspace echoed, timer restarted");
 }
 
+// The Backspaces that take the host's characters off go out through
+// SendInput, so they queue behind any key the user has already pressed. Typed
+// fast at the start of a cell - "thuwr" while Excel was still opening its cell
+// editor - the third key arrived before them, found no word to join (the
+// sequence keeps the usual cell logic out of the way) and was composed on its
+// own; the Backspace then erased that composition instead of Excel's "t", and
+// the word put back went in after the "t": tthử, the u lost. A letter that
+// overtakes the erase is held instead and joins the word the sequence puts
+// back. Only letters - anything else goes to the host as before - and only a
+// word's worth of them.
+inline constexpr size_t kMaxExcelEditEntryHeldKeys = 32;
+
+wchar_t VietnameseIME::ExcelEditEntryKeyToHold(WPARAM wParam, LPARAM lParam) {
+    if (!excel_edit_entry_resume_ ||
+        excel_edit_entry_resume_->phase != ExcelEditEntryPhase::Erasing ||
+        excel_edit_entry_pending_backspaces_ == 0 ||
+        excel_edit_entry_resume_->raw_keys.length() >=
+            kMaxExcelEditEntryHeldKeys ||
+        HasTextShortcutModifier() ||
+        !IsValidCompositionKey(wParam, engine_.GetInputMethod())) {
+        return 0;
+    }
+    return TranslateKey(wParam, lParam);
+}
+
+void VietnameseIME::HoldKeyBehindExcelEditEntryErase(wchar_t ch) {
+    if (ch == 0 || !excel_edit_entry_resume_) {
+        return;
+    }
+    ExcelEditEntryResume& entry = *excel_edit_entry_resume_;
+    // Sized first, so no buffer holding the keys is let go part-filled.
+    std::wstring raw;
+    raw.reserve(entry.raw_keys.length() + 1);
+    raw.assign(entry.raw_keys);
+    raw.push_back(ch);
+    // The engine holds nothing while the sequence runs: the edit session at
+    // its end writes the word, and resets the engine on its way through.
+    engine_.Clear();
+    for (const wchar_t key : raw) {
+        engine_.ProcessKey(key);
+    }
+    std::wstring display = engine_.GetDisplayString();
+    engine_.Clear();
+    SecureEraseString(entry.raw_keys);
+    entry.raw_keys = std::move(raw);
+    if (!display.empty()) {
+        SecureEraseString(entry.display_text);
+        entry.display_text = std::move(display);
+    }
+    SecureEraseString(display);
+    logger::LogFormat(
+        logger::Level::Info,
+        L"Excel edit-entry: a key overtook the erase and joins the word (%zu keys)",
+        entry.raw_keys.length());
+}
+
 void VietnameseIME::SettleExcelEditEntryResume(ITfContext* pic) {
     if (!excel_edit_entry_resume_) {
         return;
@@ -9165,7 +9208,13 @@ void VietnameseIME::PrepareExcelFormulaSession(
                 excel_formula_chars_);
         } else if (excel_formula_state_ == core::ExcelFormulaSessionState::QuotedText) {
             ++excel_formula_chars_;
-            last_quoted_chars_ = excel_quote_chars_;
+            // The word still being composed is committed by this key, after
+            // this has run, and EndComposition adds it to the quoted text only
+            // while the state is still QuotedText - which it no longer is. So
+            // it is counted here: `="Việt"` saved 0, and two Backspaces then
+            // took the opening quote for gone with the caret still inside the
+            // string, where every key went in untouched.
+            last_quoted_chars_ = excel_quote_chars_ + composing_chars;
             excel_has_closed_quote_ = true;
             excel_formula_chars_after_closed_quote_ = 0;
             excel_formula_state_ = core::ExcelFormulaSessionState::FormulaSyntax;
@@ -9554,10 +9603,9 @@ bool VietnameseIME::ProcessExplorerEditChar(wchar_t ch) {
     DWORD sel_end = 0;
     ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start), reinterpret_cast<LPARAM>(&sel_end));
 
-    const bool can_replace_previous =
-        direct_inline_display_length_ > 0 &&
-        sel_start == sel_end &&
-        sel_start >= direct_inline_display_length_;
+    const bool can_replace_previous = CanContinueWin32EditDirectInline(
+        direct_inline_display_length_, win32_direct_inline_caret_,
+        sel_start, sel_end);
 
     if (!can_replace_previous) {
         CaptureWin32ShorthandSelection(
@@ -9583,6 +9631,7 @@ bool VietnameseIME::ProcessExplorerEditChar(wchar_t ch) {
     ::SendMessageW(hwnd, EM_SETSEL, replace_start, replace_end);
     ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(display.c_str()));
     direct_inline_display_length_ = display.length();
+    win32_direct_inline_caret_ = replace_start + display.length();
     SecureEraseString(display);
     return true;
 }
@@ -9596,7 +9645,9 @@ bool VietnameseIME::ProcessExplorerEditBackspace() {
     DWORD sel_start = 0;
     DWORD sel_end = 0;
     ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start), reinterpret_cast<LPARAM>(&sel_end));
-    if (sel_start != sel_end || sel_start < direct_inline_display_length_) {
+    if (!CanContinueWin32EditDirectInline(
+            direct_inline_display_length_, win32_direct_inline_caret_,
+            sel_start, sel_end)) {
         ResetDirectInlineState();
         return false;
     }
@@ -9613,6 +9664,7 @@ bool VietnameseIME::ProcessExplorerEditBackspace() {
         ResetDirectInlineState();
     } else {
         direct_inline_display_length_ = display.length();
+        win32_direct_inline_caret_ = replace_start + display.length();
     }
 
     SecureEraseString(raw);
@@ -9736,10 +9788,9 @@ bool VietnameseIME::ProcessWin32EditDirectChar(HWND hwnd, wchar_t ch) {
     DWORD sel_end = 0;
     ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start), reinterpret_cast<LPARAM>(&sel_end));
 
-    const bool can_replace_previous =
-        direct_inline_display_length_ > 0 &&
-        sel_start == sel_end &&
-        sel_start >= direct_inline_display_length_;
+    const bool can_replace_previous = CanContinueWin32EditDirectInline(
+        direct_inline_display_length_, win32_direct_inline_caret_,
+        sel_start, sel_end);
 
     if (!can_replace_previous) {
         CaptureWin32ShorthandSelection(
@@ -9765,6 +9816,7 @@ bool VietnameseIME::ProcessWin32EditDirectChar(HWND hwnd, wchar_t ch) {
     ::SendMessageW(hwnd, EM_SETSEL, replace_start, replace_end);
     ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(display.c_str()));
     direct_inline_display_length_ = display.length();
+    win32_direct_inline_caret_ = replace_start + display.length();
     SecureEraseString(display);
     return true;
 }
@@ -9777,7 +9829,9 @@ bool VietnameseIME::ProcessWin32EditDirectBackspace(HWND hwnd) {
     DWORD sel_start = 0;
     DWORD sel_end = 0;
     ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start), reinterpret_cast<LPARAM>(&sel_end));
-    if (sel_start != sel_end || sel_start < direct_inline_display_length_) {
+    if (!CanContinueWin32EditDirectInline(
+            direct_inline_display_length_, win32_direct_inline_caret_,
+            sel_start, sel_end)) {
         ResetDirectInlineState();
         return false;
     }
@@ -9794,6 +9848,7 @@ bool VietnameseIME::ProcessWin32EditDirectBackspace(HWND hwnd) {
         ResetDirectInlineState();
     } else {
         direct_inline_display_length_ = display.length();
+        win32_direct_inline_caret_ = replace_start + display.length();
     }
 
     SecureEraseString(raw);
@@ -10013,6 +10068,7 @@ bool VietnameseIME::ProcessScintillaDirectChar(HWND hwnd, wchar_t ch) {
     const bool can_replace_previous = CanContinueScintillaDirectInline(
         scintilla_direct_inline_byte_length_ > 0,
         scintilla_direct_inline_start_,
+        scintilla_direct_inline_byte_length_,
         sel_start,
         sel_end);
 
@@ -10078,7 +10134,10 @@ bool VietnameseIME::ProcessScintillaDirectBackspace(HWND hwnd) {
     size_t sel_start = static_cast<size_t>((std::min)(sel_start_lr, sel_end_lr));
     size_t sel_end = static_cast<size_t>((std::max)(sel_start_lr, sel_end_lr));
 
-    if (sel_start != sel_end || sel_start < scintilla_direct_inline_start_) {
+    if (!CanContinueScintillaDirectInline(
+            scintilla_direct_inline_byte_length_ > 0,
+            scintilla_direct_inline_start_,
+            scintilla_direct_inline_byte_length_, sel_start, sel_end)) {
         ResetDirectInlineState();
         return false;
     }
@@ -11107,6 +11166,26 @@ bool VietnameseIME::TryResumeFakeBackspaceOnBackspace() {
     return false;
 }
 
+// A key pressed with Ctrl, Alt or Win held, while a word is being written
+// straight into the field (Notepad++, Notepad, Win32 Edits, Explorer, the
+// apps typed with injected keys). Whatever the shortcut does - moves the
+// caret, deletes a word, undoes, pastes - the word on screen is no longer the
+// one being written, and the next letter rewriting it overwrote other text:
+// Ctrl+Z or Ctrl+Backspace then a letter replaced what now stood where the
+// word had been. So the word ends here. The modifier keys themselves are
+// passed over: Ctrl pressed and let go, or the Ctrl+Shift toggle, are not a
+// shortcut on the word.
+void VietnameseIME::EndDirectInlineWordForShortcut(
+    WPARAM wParam, const wchar_t* sink) {
+    if (IsModifierKey(wParam) || !HasDirectInlineState()) {
+        return;
+    }
+    logger::LogFormat(logger::Level::Info,
+                      L"%ls: shortcut key 0x%02X ends the direct inline word",
+                      sink, static_cast<unsigned>(wParam));
+    ResetDirectInlineState();
+}
+
 void VietnameseIME::ResetDirectInlineState(
     bool preserve_pending_shorthand_selection) noexcept {
     engine_.SecureClear();
@@ -11116,6 +11195,7 @@ void VietnameseIME::ResetDirectInlineState(
     direct_inline_display_length_ = 0;
     scintilla_direct_inline_byte_length_ = 0;
     scintilla_direct_inline_start_ = 0;
+    win32_direct_inline_caret_ = kNoDirectInlineCaret;
     word_reconversion_composition_active_ = false;
     ResetBrowserUrlNativeMode();
 }
@@ -16182,9 +16262,18 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
             // The host would not let the text before the caret be read, which
             // is not the same as the text being something else. Excel's cell
             // editor is one: the range will not move back over what was
-            // committed. See RestoreEnglishForHotkey.
+            // committed (shift 0, read E_FAIL). See RestoreEnglishForHotkey.
+            // A range that moved back part of the way met the start of the
+            // document: the text there is readable, and shorter than the word,
+            // so it is not the word. Counted unreadable, that had Alt+Backspace
+            // near the start of a document retype the word blind over
+            // whatever was there.
+            const bool range_moved =
+                exact_status.shifted != 0 || spaced_status.shifted != 0;
             last_restore_host_unreadable_ =
-                stage != VerificationFailureStage::Match;
+                stage == VerificationFailureStage::Clone ||
+                stage == VerificationFailureStage::Read ||
+                (stage == VerificationFailureStage::Shift && !range_moved);
             logger::LogFormat(
                 logger::Level::Warning,
                 L"TSF restore verify failed: stage=%d, telegram=%d, "
@@ -16732,8 +16821,14 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
         if (sel_start >= 0 && sel_start == sel_end) {
             size_t caret = static_cast<size_t>(sel_start);
             const size_t expected_caret = last_commit_undo_->expected_caret_offset;
-            const bool has_trailing_space = resume_after_boundary &&
-                                            caret > expected_caret && caret - expected_caret == 1;
+            // After the space that ended the word as well. Backspace reopens
+            // the word there (resume_after_boundary); Esc and Alt+Backspace
+            // give it back as its keys and keep the space. They asked for
+            // the caret to be right after the word, which it never is in a
+            // field typed into directly, since a space is what ends a word
+            // there, and both always failed.
+            const bool has_trailing_space =
+                caret > expected_caret && caret - expected_caret == 1;
             if (caret == expected_caret || has_trailing_space) {
                 std::string display_utf8;
                 if (!ConvertWideToUtf8(last_commit_undo_->display_text, display_utf8)) {
@@ -16779,7 +16874,7 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     }
                 }
 
-                if (has_trailing_space) {
+                if (has_trailing_space && resume_after_boundary) {
                     ReplayCommittedWord(*last_commit_undo_);
                     std::wstring restored_display = engine_.GetDisplayString();
                     std::string restored_utf8;
@@ -16823,6 +16918,9 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     return false;
                 }
 
+                if (has_trailing_space) {
+                    raw_utf8.push_back(' ');
+                }
                 ::SendMessageW(hwnd, SCI_SETSEL, start_pos, caret);
                 logger::LogFormat(logger::Level::Info, L"TryRestoreLastCommittedRawDirectInline (Scintilla) match: replacing with raw (len: %zu)", raw_utf8.length());
                 ::SendMessageW(hwnd, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(raw_utf8.c_str()));
@@ -16841,8 +16939,14 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
         if (sel_start == sel_end) {
             size_t caret = static_cast<size_t>(sel_end);
             const size_t expected_caret = last_commit_undo_->expected_caret_offset;
-            const bool has_trailing_space = resume_after_boundary &&
-                                            caret > expected_caret && caret - expected_caret == 1;
+            // After the space that ended the word as well. Backspace reopens
+            // the word there (resume_after_boundary); Esc and Alt+Backspace
+            // give it back as its keys and keep the space. They asked for
+            // the caret to be right after the word, which it never is in a
+            // field typed into directly, since a space is what ends a word
+            // there, and both always failed.
+            const bool has_trailing_space =
+                caret > expected_caret && caret - expected_caret == 1;
             if (caret == expected_caret || has_trailing_space) {
                 const int text_len = ::GetWindowTextLengthW(hwnd);
                 if (text_len < 0) {
@@ -16872,7 +16976,7 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     }
                 }
 
-                if (has_trailing_space) {
+                if (has_trailing_space && resume_after_boundary) {
                     ReplayCommittedWord(*last_commit_undo_);
                     std::wstring restored_display = engine_.GetDisplayString();
                     if (restored_display.empty()) {
@@ -16890,6 +16994,8 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                                       restored_display.length(), last_commit_undo_->raw_keys.length());
                     ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(restored_display.c_str()));
                     direct_inline_display_length_ = restored_display.length();
+                    win32_direct_inline_caret_ =
+                        verified_span->start + restored_display.length();
 
                     SecureEraseString(restored_display);
                     SecureEraseVector(text_buf);
@@ -16905,9 +17011,14 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     return false;
                 }
 
+                std::wstring replacement = last_commit_undo_->raw_keys;
+                if (has_trailing_space) {
+                    replacement.push_back(L' ');
+                }
                 ::SendMessageW(hwnd, EM_SETSEL, verified_span->start, verified_span->end);
-                logger::LogFormat(logger::Level::Info, L"TryRestoreLastCommittedRawDirectInline (Edit) match: replacing with raw (len: %zu)", last_commit_undo_->raw_keys.length());
-                ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(last_commit_undo_->raw_keys.c_str()));
+                logger::LogFormat(logger::Level::Info, L"TryRestoreLastCommittedRawDirectInline (Edit) match: replacing with raw (len: %zu)", replacement.length());
+                ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
+                SecureEraseString(replacement);
                 SecureEraseVector(text_buf);
                 SecureEraseString(current_text);
                 ClearLastCommitUndo();
@@ -17084,7 +17195,53 @@ bool VietnameseIME::HasEnglishRestoreTarget(ITfContext* pic) {
            !IsDirectCommitApp() &&
            last_commit_undo_->raw_keys != last_commit_undo_->display_text &&
            IsCommitUndoRestoreWindowValid(
-               GetTickCount64(), last_commit_undo_->committed_tick);
+               GetTickCount64(), last_commit_undo_->committed_tick) &&
+           DirectInlineCommitCaretIntact();
+}
+
+// Whether a word committed straight into a Scintilla or Win32 Edit control is
+// still where the restore looks for it: the caret right after it, or after the
+// space that followed it. Anywhere else the restore is bound to fail, and the
+// key is the application's. Taken for a target regardless, Alt+Backspace was
+// eaten for the ten seconds after every word - which in Notepad++ is undo.
+// Words committed through TSF, and other controls, are left to the restore.
+bool VietnameseIME::DirectInlineCommitCaretIntact() {
+    if (!last_commit_undo_ || last_commit_undo_->is_tsf) {
+        return true;
+    }
+    const HWND hwnd = last_commit_undo_->hwnd;
+    if (!hwnd || hwnd != GetBestFocusWindow()) {
+        return false;
+    }
+    DWORD window_process = 0;
+    ::GetWindowThreadProcessId(hwnd, &window_process);
+    if (window_process != ::GetCurrentProcessId()) {
+        return false;
+    }
+    size_t caret = 0;
+    if (ClassNameEquals(hwnd, L"Scintilla")) {
+        constexpr UINT SCI_GETSELECTIONSTART = 2143;
+        constexpr UINT SCI_GETSELECTIONEND = 2145;
+        const LRESULT start = ::SendMessageW(hwnd, SCI_GETSELECTIONSTART, 0, 0);
+        const LRESULT end = ::SendMessageW(hwnd, SCI_GETSELECTIONEND, 0, 0);
+        if (start < 0 || start != end) {
+            return false;
+        }
+        caret = static_cast<size_t>(start);
+    } else if (ClassNameEquals(hwnd, L"Edit")) {
+        DWORD start = 0;
+        DWORD end = 0;
+        ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                       reinterpret_cast<LPARAM>(&end));
+        if (start != end) {
+            return false;
+        }
+        caret = static_cast<size_t>(end);
+    } else {
+        return true;
+    }
+    const size_t expected = last_commit_undo_->expected_caret_offset;
+    return caret == expected || caret == expected + 1;
 }
 
 // Esc gives back the keys a word was typed with: the word being composed, the
@@ -17192,7 +17349,11 @@ bool VietnameseIME::RestoreEnglishForHotkey(ITfContext* pic) {
         // Backspace per character and one for the space, then the keys and
         // the space again. Only in the window it was typed into, and only
         // when the host refused the read, never when it read something else.
-        if (!restored && last_restore_host_unreadable_ &&
+        //
+        // Excel only. It is the one host known to refuse the read, and a
+        // retype nobody can check is not to be done on a guess anywhere
+        // else.
+        if (!restored && last_restore_host_unreadable_ && IsExcelApp() &&
             committed_hwnd != nullptr &&
             committed_hwnd == GetBestFocusWindow() &&
             !committed_display.empty() && !committed_keys.empty()) {

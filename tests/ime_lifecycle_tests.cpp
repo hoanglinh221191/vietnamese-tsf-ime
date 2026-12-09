@@ -101,6 +101,7 @@ int WINAPI ToUnicodeEx(UINT key, UINT, const BYTE*, LPWSTR output, int size, UIN
     if (size < 1) return 0;
     if (key >= 'A' && key <= 'Z') { output[0] = static_cast<wchar_t>(key + 32); return 1; }
     if (key >= '0' && key <= '9') { output[0] = static_cast<wchar_t>(key); return 1; }
+    if (key == VK_OEM_7) { output[0] = L'"'; return 1; }
     return 0;
 }
 LPARAM WINAPI GetMessageExtraInfo() { return 0; }
@@ -945,6 +946,91 @@ void TestFailedLocalRestorePersistence() {
 }
 }
 
+// "thuwr" typed fast at the start of a cell: the u arrived before the
+// Backspace erasing Excel's own "t". It is held and joins the word.
+void TestExcelKeyOvertakingErase() {
+    fixture::Reset();
+    Context cell;
+    ImeOwner ime;
+    ime->OnPushContext(&cell);
+    vn_ime::VietnameseIME::ExcelEditEntryResume entry;
+    entry.raw_keys = L"th";
+    entry.display_text = L"th";
+    entry.erase_chars = 1;
+    entry.phase = vn_ime::VietnameseIME::ExcelEditEntryPhase::Erasing;
+    ime->excel_edit_entry_resume_ = std::move(entry);
+    ime->excel_edit_entry_pending_backspaces_ = 1;
+
+    const wchar_t u = ime->ExcelEditEntryKeyToHold('U', 0);
+    Expect(u == L'u', "Excel: a letter that overtakes the erase is held");
+    ime->HoldKeyBehindExcelEditEntryErase(u);
+    Expect(ime->excel_edit_entry_resume_->raw_keys == L"thu" &&
+               ime->excel_edit_entry_resume_->display_text == L"thu",
+           "Excel: the held letter joins the word put back");
+    ime->HoldKeyBehindExcelEditEntryErase(ime->ExcelEditEntryKeyToHold('W', 0));
+    Expect(ime->excel_edit_entry_resume_->display_text == L"thư",
+           "Excel: and the word reads on with it (thư)");
+    Expect(ime->engine_.GetRawString().empty(),
+           "Excel: the engine holds nothing while the sequence runs");
+    Expect(ime->ExcelEditEntryKeyToHold(VK_SPACE, 0) == 0,
+           "Excel: a space is not held");
+    ime->excel_edit_entry_pending_backspaces_ = 0;
+    Expect(ime->ExcelEditEntryKeyToHold('R', 0) == 0,
+           "Excel: once the erase has come back, letters carry on as usual");
+    ime->ClearExcelEditEntryResume();
+}
+
+// `="Việt"`: the word still being composed when the string is closed counts
+// as quoted text, so two Backspaces stay inside the string.
+void TestExcelClosingQuoteCountsComposingWord() {
+    fixture::Reset();
+    Context cell;
+    ImeOwner ime;
+    ime->OnPushContext(&cell);
+    ime->host_process_name_ = L"excel.exe";
+    Expect(ime->IsExcelApp(), "Excel: the fixture is Excel");
+    ime->excel_formula_state_ = vn_ime::core::ExcelFormulaSessionState::QuotedText;
+    ime->excel_formula_chars_ = 2;
+    ime->excel_quote_chars_ = 0;
+    for (const wchar_t key : std::wstring(L"Vieetj")) {
+        ime->engine_.ProcessKey(key);
+    }
+    Expect(ime->engine_.GetDisplayString() == L"Việt", "Excel: Việt is being composed");
+    ime->PrepareExcelFormulaSession(&cell, VK_OEM_7, 0, true);
+    Expect(ime->excel_formula_state_ == vn_ime::core::ExcelFormulaSessionState::FormulaSyntax &&
+               ime->last_quoted_chars_ == 4,
+           "Excel: the closing quote counts the composed word");
+    ime->engine_.SecureClear();
+    ime->PrepareExcelFormulaSession(&cell, VK_BACK, 0, true);
+    Expect(ime->excel_formula_state_ == vn_ime::core::ExcelFormulaSessionState::QuotedText &&
+               ime->excel_quote_chars_ == 4,
+           "Excel: Backspace over the quote is back inside the string");
+    ime->PrepareExcelFormulaSession(&cell, VK_BACK, 0, true);
+    Expect(ime->excel_formula_state_ == vn_ime::core::ExcelFormulaSessionState::QuotedText &&
+               ime->excel_quote_chars_ == 3,
+           "Excel: and the next Backspace takes a letter, not the opening quote");
+}
+
+// A shortcut on a word written straight into the field ends it; a modifier
+// pressed on its own does not.
+void TestShortcutEndsDirectInlineWord() {
+    fixture::Reset();
+    ImeOwner ime;
+    for (const wchar_t key : std::wstring(L"tieengs")) {
+        ime->engine_.ProcessKey(key);
+    }
+    ime->direct_inline_display_length_ = 5;
+    ime->win32_direct_inline_caret_ = 12;
+    ime->EndDirectInlineWordForShortcut(VK_CONTROL, L"test");
+    Expect(ime->direct_inline_display_length_ == 5,
+           "shortcut: Ctrl on its own keeps the word");
+    ime->EndDirectInlineWordForShortcut('Z', L"test");
+    Expect(ime->direct_inline_display_length_ == 0 &&
+               ime->win32_direct_inline_caret_ == vn_ime::kNoDirectInlineCaret &&
+               ime->engine_.GetRawString().empty(),
+           "shortcut: Ctrl+Z ends the word");
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -961,6 +1047,9 @@ int main() {
     TestRestoreOwnershipAndCancellation();
     TestTrayChoiceDuringPendingRestore();
     TestFailedLocalRestorePersistence();
+    TestExcelKeyOvertakingErase();
+    TestExcelClosingQuoteCountsComposingWord();
+    TestShortcutEndsDirectInlineWord();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

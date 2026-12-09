@@ -2378,12 +2378,81 @@ inline bool ShouldCommitNotepadPlusPlusDirectInlineBoundary(
     return ch == L' ' && ShouldUseNotepadPlusPlusDirectInline(process_name, class_name);
 }
 
+// Whether a console window's title names a program that wants Esc for itself
+// - an editor or a remote shell running in the console - so that Esc on a word
+// being typed is passed on to it as well as reverting the word. Matched as
+// whole words, the title split at anything not a letter or digit: found
+// anywhere in it, "vi" matched "antigravity", "service", "review" and
+// "Visual", and Esc reached PowerShell and CMD, which clear the whole line.
+inline bool ConsoleTitleNamesEscapeProgram(std::wstring_view title) noexcept {
+    constexpr std::wstring_view kPrograms[] = {
+        L"vi", L"vim", L"nvim", L"ssh", L"nano", L"tmux", L"emacs", L"wsl",
+        L"bash"};
+    wchar_t word[16] = {};
+    size_t length = 0;
+    bool too_long = false;
+    const auto word_names_program = [&] {
+        if (length == 0 || too_long) {
+            return false;
+        }
+        const std::wstring_view found(word, length);
+        for (const std::wstring_view program : kPrograms) {
+            if (found == program) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const wchar_t c : title) {
+        const bool letter = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+        const bool digit = c >= L'0' && c <= L'9';
+        if (letter || digit) {
+            if (length < std::size(word)) {
+                word[length++] = (c >= L'A' && c <= L'Z')
+                    ? static_cast<wchar_t>(c - L'A' + L'a')
+                    : c;
+            } else {
+                too_long = true;
+            }
+            continue;
+        }
+        if (word_names_program()) {
+            return true;
+        }
+        length = 0;
+        too_long = false;
+    }
+    return word_names_program();
+}
+
+// Whether the caret is still where Neokey left it, at the end of the word it
+// is writing straight into the control, so the next key goes on with that word.
+// Anywhere else and the word is over: the next key would rewrite a span of
+// text that is no longer the word. Being past the word's start used to be
+// enough, and a Ctrl+End, Ctrl+Backspace or Ctrl+Z in the middle of a word -
+// none of which ends it - had the next letter overwrite whatever now lay where
+// the word had been. Scintilla counts in bytes, a Win32 Edit in characters.
 inline bool CanContinueScintillaDirectInline(
     bool has_inline,
     size_t inline_start,
+    size_t inline_byte_length,
     size_t selection_start,
     size_t selection_end) noexcept {
-    return has_inline && selection_start == selection_end && selection_start >= inline_start;
+    return has_inline && selection_start == selection_end &&
+           selection_start == inline_start + inline_byte_length;
+}
+
+// No caret recorded for a word written into a Win32 Edit.
+inline constexpr size_t kNoDirectInlineCaret = static_cast<size_t>(-1);
+
+inline bool CanContinueWin32EditDirectInline(
+    size_t inline_length,
+    size_t inline_caret,
+    size_t selection_start,
+    size_t selection_end) noexcept {
+    return inline_length > 0 && inline_caret != kNoDirectInlineCaret &&
+           inline_caret >= inline_length && selection_start == selection_end &&
+           selection_start == inline_caret;
 }
 
 inline std::vector<std::wstring> NormalizeProcessList(const std::vector<std::wstring>& apps) {

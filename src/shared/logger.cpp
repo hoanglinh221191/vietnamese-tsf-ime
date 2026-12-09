@@ -13,42 +13,31 @@
 
 namespace vn_ime::logger {
 
+// Whether this process sits on a secure desktop: Winlogon, where the sign-in
+// and lock screens and the UAC prompt run, or the screen saver's. Decided from
+// the thread's own desktop, which a thread keeps, and asked once per process.
+//
+// It used to compare that desktop with the one taking input at the moment of
+// asking, and the answer was kept for good: an app that started, or first
+// took Neokey, while the screen was locked or a UAC prompt was up was taken
+// for the secure desktop for the rest of its life. Every key went to it as
+// typed and its log stayed off, with nothing to say why. A thread whose
+// desktop is not taking input is sent no keys in any case.
+//
+// A desktop that cannot be named counts as secure.
 static bool DetectSecureDesktop() {
-    HDESK hInputDesktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (hInputDesktop == nullptr) {
-        return true; 
-    }
-
-    wchar_t szInputDesktopName[256] = { 0 };
-    DWORD dwNeeded = 0;
-    if (!GetUserObjectInformationW(hInputDesktop, UOI_NAME, szInputDesktopName, sizeof(szInputDesktopName), &dwNeeded)) {
-        CloseDesktop(hInputDesktop);
+    HDESK thread_desktop = GetThreadDesktop(GetCurrentThreadId());
+    if (thread_desktop == nullptr) {
         return true;
     }
-    CloseDesktop(hInputDesktop);
-
-    HDESK hThreadDesktop = GetThreadDesktop(GetCurrentThreadId());
-    if (hThreadDesktop == nullptr) {
+    wchar_t name[256] = { 0 };
+    DWORD needed = 0;
+    if (!GetUserObjectInformationW(thread_desktop, UOI_NAME, name,
+                                   sizeof(name), &needed)) {
         return true;
     }
-    wchar_t szThreadDesktopName[256] = { 0 };
-    if (!GetUserObjectInformationW(hThreadDesktop, UOI_NAME, szThreadDesktopName, sizeof(szThreadDesktopName), &dwNeeded)) {
-        return true;
-    }
-
-    if (_wcsicmp(szInputDesktopName, szThreadDesktopName) != 0) {
-        return true;
-    }
-    if (_wcsicmp(szInputDesktopName, L"Winlogon") == 0 || 
-        _wcsicmp(szInputDesktopName, L"Screen-saver") == 0) {
-        return true;
-    }
-    if (_wcsicmp(szThreadDesktopName, L"Winlogon") == 0 || 
-        _wcsicmp(szThreadDesktopName, L"Screen-saver") == 0) {
-        return true;
-    }
-
-    return false;
+    return _wcsicmp(name, L"Winlogon") == 0 ||
+           _wcsicmp(name, L"Screen-saver") == 0;
 }
 
 static bool DetectAppContainer() {

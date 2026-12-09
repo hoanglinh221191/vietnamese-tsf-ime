@@ -396,6 +396,8 @@ public:
         const std::wstring& text, const std::wstring& old_text = L"",
         wchar_t ch = 0, bool* text_applied = nullptr,
         ITfRange** applied_range = nullptr);
+    void EndDirectInlineWordForShortcut(WPARAM wParam,
+                                        const wchar_t* sink);
     void ResetDirectInlineState(
         bool preserve_pending_shorthand_selection = false) noexcept;
 
@@ -884,6 +886,10 @@ private:
     size_t direct_inline_display_length_ = 0;
     size_t scintilla_direct_inline_byte_length_ = 0;
     size_t scintilla_direct_inline_start_ = 0;
+    // Where a Win32 Edit's caret was left by the last write of the word, which
+    // the next key must find it at to go on with it. See
+    // CanContinueWin32EditDirectInline.
+    size_t win32_direct_inline_caret_ = kNoDirectInlineCaret;
     bool word_reconversion_composition_active_ = false;
     core::ExcelFormulaSessionState ComputeExcelFormulaStateFromBuffer() const noexcept;
     core::ExcelFormulaSessionState excel_formula_state_ = core::ExcelFormulaSessionState::Idle;
@@ -985,6 +991,11 @@ private:
     // Counts one synthetic Backspace back off the list, and once the last one
     // has been seen restarts the timer from that moment.
     void NoteExcelEditEntryBackspaceEcho(WPARAM wParam) noexcept;
+    // A letter typed while the Backspaces erasing the host's characters are
+    // still on their way: the character it types, or 0 when the key is not
+    // one to hold. See HoldKeyBehindExcelEditEntryErase.
+    wchar_t ExcelEditEntryKeyToHold(WPARAM wParam, LPARAM lParam);
+    void HoldKeyBehindExcelEditEntryErase(wchar_t ch);
     static VOID CALLBACK ExcelEditEntryResumeTimerProc(
         HWND hwnd, UINT message, UINT_PTR timer_id, DWORD time);
 
@@ -1322,6 +1333,7 @@ private:
     // give back the key is the application's.
     bool IsEnglishRestoreHotkey(WPARAM wParam) const noexcept;
     bool HasEnglishRestoreTarget(ITfContext* pic);
+    bool DirectInlineCommitCaretIntact();
     bool RestoreEnglishForHotkey(ITfContext* pic);
     // Whether Esc has keys to give back here, so that it is Neokey's rather
     // than the application's. See the definition.

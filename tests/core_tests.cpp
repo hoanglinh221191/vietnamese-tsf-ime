@@ -2407,12 +2407,53 @@ void test_app_blocklist_config_helpers() {
                 "Only classic Notepad's Edit: not Windows 11's Notepad, not Notepad++");
     assert_true(!vn_ime::ShouldCommitNotepadPlusPlusDirectInlineBoundary(L"notepad.exe", L"Edit", L' '),
                 "Plain Notepad space keeps existing behavior");
-    assert_true(vn_ime::CanContinueScintillaDirectInline(true, 10, 16, 16),
+    assert_true(vn_ime::CanContinueScintillaDirectInline(true, 10, 6, 16, 16),
                 "Scintilla direct inline continues from fixed anchor after multibyte replacement");
-    assert_true(!vn_ime::CanContinueScintillaDirectInline(true, 10, 9, 9),
+    assert_true(!vn_ime::CanContinueScintillaDirectInline(true, 10, 6, 9, 9),
                 "Scintilla direct inline resets if caret moves before fixed anchor");
-    assert_true(!vn_ime::CanContinueScintillaDirectInline(true, 10, 12, 13),
+    assert_true(!vn_ime::CanContinueScintillaDirectInline(true, 10, 6, 12, 13),
                 "Scintilla direct inline resets on non-empty selection");
+    // Past the word is not the end of it: Ctrl+End, or Ctrl+Backspace and a
+    // letter, rewrote whatever lay where the word had been.
+    assert_true(!vn_ime::CanContinueScintillaDirectInline(true, 10, 6, 40, 40),
+                "Scintilla direct inline resets if the caret moved past the word");
+    assert_true(!vn_ime::CanContinueScintillaDirectInline(true, 10, 6, 13, 13),
+                "Scintilla direct inline resets if the caret moved into the word");
+    assert_true(!vn_ime::CanContinueScintillaDirectInline(false, 10, 6, 16, 16),
+                "Scintilla direct inline needs a word");
+    assert_true(vn_ime::CanContinueWin32EditDirectInline(4, 9, 9, 9),
+                "Edit direct inline continues at the caret its last write left");
+    assert_true(!vn_ime::CanContinueWin32EditDirectInline(4, 9, 20, 20),
+                "Edit direct inline resets if the caret moved past the word (Ctrl+End)");
+    assert_true(!vn_ime::CanContinueWin32EditDirectInline(4, 9, 6, 6),
+                "Edit direct inline resets if the caret moved back (Ctrl+Left)");
+    assert_true(!vn_ime::CanContinueWin32EditDirectInline(4, 9, 5, 9),
+                "Edit direct inline resets on a selection");
+    assert_true(!vn_ime::CanContinueWin32EditDirectInline(4, vn_ime::kNoDirectInlineCaret, 9, 9),
+                "Edit direct inline needs the caret of its own last write");
+    assert_true(!vn_ime::CanContinueWin32EditDirectInline(0, 9, 9, 9),
+                "Edit direct inline needs a word");
+    // Esc goes on to an editor or remote shell named in a console's title,
+    // matched as whole words: "vi" inside a word sent Esc to PowerShell.
+    assert_true(vn_ime::ConsoleTitleNamesEscapeProgram(L"vim notes.txt"), "console title: vim");
+    assert_true(vn_ime::ConsoleTitleNamesEscapeProgram(L"vi"), "console title: vi alone");
+    assert_true(vn_ime::ConsoleTitleNamesEscapeProgram(L"NVIM"), "console title: nvim, any case");
+    assert_true(vn_ime::ConsoleTitleNamesEscapeProgram(L"C:\\Windows\\System32\\OpenSSH\\ssh.exe"),
+                "console title: ssh.exe by path");
+    assert_true(vn_ime::ConsoleTitleNamesEscapeProgram(L"tmux new -s work"), "console title: tmux");
+    assert_true(vn_ime::ConsoleTitleNamesEscapeProgram(L"bash.exe"), "console title: bash.exe");
+    assert_true(!vn_ime::ConsoleTitleNamesEscapeProgram(
+                    L"C:\\Users\\me\\OneDrive\\Documents\\antigravity\\project"),
+                "console title: antigravity is no vi");
+    assert_true(!vn_ime::ConsoleTitleNamesEscapeProgram(L"Developer PowerShell for Visual Studio"),
+                "console title: Visual is no vi");
+    assert_true(!vn_ime::ConsoleTitleNamesEscapeProgram(L"review - service status"),
+                "console title: review and service are no vi");
+    assert_true(!vn_ime::ConsoleTitleNamesEscapeProgram(L"Administrator: Windows PowerShell"),
+                "console title: plain PowerShell");
+    assert_true(!vn_ime::ConsoleTitleNamesEscapeProgram(L""), "console title: empty");
+    assert_true(!vn_ime::ConsoleTitleNamesEscapeProgram(L"supercalifragilisticvim"),
+                "console title: a long word ending in vim is not vim");
 
     assert_eq(vn_ime::NormalizeProcessName(L"notepad++.exe"), L"notepad++.exe", "Blocklist normalize: bare name");
     assert_eq(vn_ime::NormalizeProcessName(L" C:\\Path\\Notepad++.EXE "), L"notepad++.exe", "Blocklist normalize: path trim lower");
