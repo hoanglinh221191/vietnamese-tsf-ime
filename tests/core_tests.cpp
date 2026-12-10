@@ -2270,6 +2270,119 @@ void test_reconversion_ad_hoc_corpus() {
     assert_eq(telex_doan, L"\u0111o\u00E0n", "Telex caret edit: don + a -> doan");
 }
 
+// A box rewritten in place, with nothing composing: Explorer's rename box,
+// Scintilla, Telegram. `text` has a | where the caret is. Each key is given to
+// the rules the way those paths do, and goes in as typed when they decline it.
+std::wstring type_in_place(
+    std::wstring text, std::wstring_view keys, InputMethod method,
+    bool move_between_keys = false) {
+    size_t caret = text.find(L'|');
+    text.erase(caret, 1);
+    ReconversionRepeat repeat;
+    const int window = 0;
+    for (const wchar_t key : keys) {
+        std::optional<ReconversionEdit> edit =
+            repeat.SecondPress(text, caret, caret, key, &window, caret);
+        if (!edit) {
+            edit = BuildReconversionEdit(text, caret, caret, key, method);
+        }
+        if (edit) {
+            const std::wstring before = text;
+            const size_t after = edit->start + edit->selection_end;
+            text.replace(edit->start, edit->end - edit->start, edit->replacement);
+            repeat.Remember(
+                before, caret, caret, key, method, *edit, &window, after);
+            caret = after;
+        } else {
+            repeat.Clear();
+            text.insert(caret, 1, key);
+            ++caret;
+        }
+        if (move_between_keys) {
+            repeat.Clear();
+        }
+    }
+    text.insert(caret, 1, L'|');
+    return text;
+}
+
+// "Dec10" could not be typed into a file name: each 1 put the tone on Dec or
+// took it off again. Pressed twice, a mark key is the key, as it is in a
+// composition.
+void test_reconversion_second_press() {
+    std::cout << "\nRunning test_reconversion_second_press..." << std::endl;
+    const InputMethod vni = InputMethod::VNI;
+    const InputMethod telex = InputMethod::Telex;
+
+    assert_eq(type_in_place(L"DUKT_DSA_Dec|0_2026_rev01.xlsx", L"1", vni),
+              L"DUKT_DSA_D\u00E9c|0_2026_rev01.xlsx", "Dec + 1 is still the tone");
+    assert_eq(type_in_place(L"DUKT_DSA_Dec|0_2026_rev01.xlsx", L"11", vni),
+              L"DUKT_DSA_Dec1|0_2026_rev01.xlsx", "Dec + 11 types the 1");
+    assert_eq(type_in_place(L"DUKT_DSA_Dec|_2026.xlsx", L"110", vni),
+              L"DUKT_DSA_Dec10|_2026.xlsx", "Dec + 110 is Dec10");
+    assert_eq(type_in_place(L"Dec|", L"1111", vni), L"Dec111|",
+              "Every further 1 is a 1");
+
+    assert_eq(type_in_place(L"thu|", L"77", vni), L"thu7|", "thu + 77 is thu7");
+    assert_eq(type_in_place(L"tho|", L"66", vni), L"tho6|", "tho + 66 is tho6");
+    assert_eq(type_in_place(L"do|", L"99", vni), L"do9|", "do + 99 is do9");
+    assert_eq(type_in_place(L"do|", L"ss", telex), L"dos|", "do + ss is dos");
+    assert_eq(type_in_place(L"do|", L"sS", telex), L"doS|",
+              "The second key goes in with its own case");
+    assert_eq(type_in_place(L"thu|", L"ww", telex), L"thuw|", "thu + ww is thuw");
+
+    // The word as it was before the first press, marks and all.
+    assert_eq(type_in_place(L"M\u1EE5c|.docx", L"5", vni), L"Muc|.docx",
+              "The tone key a word already has takes the tone off");
+    assert_eq(type_in_place(L"M\u1EE5c|.docx", L"55", vni),
+              L"M\u1EE5c5|.docx", "A toned word + 55 is the same word and a 5");
+    assert_eq(type_in_place(L"Ph\u01B0\u1EDDng|.docx", L"11", vni),
+              L"Ph\u01B0\u1EDDng1|.docx", "Another tone is put back too");
+
+    // With the caret inside the word the key goes in where the caret is.
+    assert_eq(type_in_place(L"ho|ang", L"11", vni), L"ho1|ang",
+              "Caret inside the word: the key goes in at the caret");
+
+    // a, e, o, d and w go in as letters first; the next one is the mark.
+    assert_eq(type_in_place(L"b|", L"aa", telex), L"b\u00E2|", "b + aa is a circumflex");
+    assert_eq(type_in_place(L"b|", L"aaa", telex), L"baa|", "b + aaa is baa");
+    assert_eq(type_in_place(L"vi|t", L"ee", telex), L"vi\u00EA|t",
+              "vi|t + ee is still the circumflex");
+
+    // Another key or a caret that moved makes it a first press again.
+    assert_eq(type_in_place(L"hoang|", L"12", vni), L"ho\u00E0ng|",
+              "A different tone key changes the tone");
+    assert_eq(type_in_place(L"ma|", L"11", vni, true), L"ma|",
+              "Forgotten in between, the key takes the tone off as before");
+
+    ReconversionRepeat repeat;
+    const int window = 0;
+    const int other_window = 0;
+    const auto edit = BuildReconversionEdit(L"Dec", 3, 3, L'1', vni);
+    assert_true(edit.has_value(), "Dec + 1 reconverts");
+    if (edit) {
+        repeat.Remember(L"Dec", 3, 3, L'1', vni, *edit, &window, 3);
+        const std::wstring after = L"D\u00E9c";
+        assert_true(repeat.SecondPress(after, 3, 3, L'1', &window, 3).has_value() &&
+                        repeat.SecondPress(after, 3, 3, L'1', &window, 3).has_value(),
+                    "Asking does not use the answer up: the test sink asks first");
+        assert_true(!repeat.SecondPress(after, 3, 3, L'2', &window, 3) &&
+                        !repeat.SecondPress(after, 3, 3, L'1', &other_window, 3) &&
+                        !repeat.SecondPress(after, 3, 3, L'1', &window, 8) &&
+                        !repeat.SecondPress(after, 0, 3, L'1', &window, 3) &&
+                        !repeat.SecondPress(L"D\u00E9n", 3, 3, L'1', &window, 3) &&
+                        !repeat.SecondPress(L"D\u00E9ch", 3, 3, L'1', &window, 3) &&
+                        !repeat.SecondPress(L"D\u00E9", 2, 2, L'1', &window, 3),
+                    "Another key, window, caret, selection or word is not the second press");
+        repeat.Clear();
+        assert_true(!repeat.SecondPress(after, 3, 3, L'1', &window, 3),
+                    "Cleared, nothing is remembered");
+        repeat.Remember(L"Dec", 0, 3, L'1', vni, *edit, &window, 3);
+        assert_true(!repeat.SecondPress(after, 3, 3, L'1', &window, 3),
+                    "A key that replaced a selection is not remembered");
+    }
+}
+
 void test_excel_formula_context() {
     std::cout << "\nRunning test_excel_formula_context..." << std::endl;
 
@@ -14823,6 +14936,7 @@ int main() {
     test_reconversion_helpers();
     test_golden_corpus();
     test_reconversion_ad_hoc_corpus();
+    test_reconversion_second_press();
     test_excel_formula_context();
     test_reconstruct_roundtrip_corpus();
     test_app_blocklist_config_helpers();

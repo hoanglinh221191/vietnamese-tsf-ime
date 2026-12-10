@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include "com_ptr.hpp"
 #include "class_factory.hpp"
@@ -66,6 +67,8 @@ inline bool edit_answers = false;
 inline DWORD edit_selection_start = 0;
 inline DWORD edit_selection_end = 0;
 inline DWORD_PTR edit_password_char = 0;
+// A real control with the keyboard focus, for a test that creates one.
+inline HWND focus_window = nullptr;
 
 void Reset() {
     config = {};
@@ -85,6 +88,7 @@ void Reset() {
     window_visible = edit_answers = false;
     edit_selection_start = edit_selection_end = 0;
     edit_password_char = 0;
+    focus_window = nullptr;
 }
 
 // The executable creates no windows, so GetFocus on its own thread is null;
@@ -99,6 +103,7 @@ DWORD WINAPI GetWindowThreadProcessId(HWND window, LPDWORD process) {
 }
 BOOL WINAPI GetGUIThreadInfo(DWORD, PGUITHREADINFO info) {
     info->hwndFocus = info->hwndActive = GetForegroundWindow();
+    if (focus_window) info->hwndFocus = focus_window;
     return TRUE;
 }
 int WINAPI GetClassNameW(HWND, LPWSTR output, int size) {
@@ -1319,6 +1324,177 @@ void TestExternalReconversionLimitedToCompositionHosts() {
     }
 }
 
+// Explorer's rename box: a real Edit control, the keys through both sinks, and
+// a key nobody claims typed by the control itself.
+void TestExplorerRenameTypesDigit() {
+    struct Case {
+        const wchar_t* name;
+        DWORD caret;
+        const wchar_t* keys;  // virtual keys; VK_LEFT and VK_RIGHT move
+        vn_ime::core::InputMethod method;
+        const wchar_t* expected;
+        const char* message;
+    };
+    const wchar_t moved[] = {L'1', VK_LEFT, VK_RIGHT, L'1', 0};
+    const wchar_t shifted[] = {L'1', VK_SHIFT, L'1', 0};
+    const auto vni = vn_ime::core::InputMethod::VNI;
+    const auto telex = vn_ime::core::InputMethod::Telex;
+    const Case cases[] = {
+        {L"DUKT_DSA_Dec0_2026_rev01.xlsx", 12, L"1", vni,
+         L"DUKT_DSA_D\u00E9c0_2026_rev01.xlsx", "rename: Dec + 1 is the tone"},
+        {L"DUKT_DSA_Dec0_2026_rev01.xlsx", 12, L"11", vni,
+         L"DUKT_DSA_Dec10_2026_rev01.xlsx", "rename: Dec + 11 types the 1"},
+        {L"DUKT_DSA_Dec_2026_rev01.xlsx", 12, L"110", vni,
+         L"DUKT_DSA_Dec10_2026_rev01.xlsx", "rename: Dec + 110 is Dec10"},
+        {L"DUKT_DSA_Dec_2026_rev01.xlsx", 12, L"1111", vni,
+         L"DUKT_DSA_Dec111_2026_rev01.xlsx", "rename: further 1s are 1s"},
+        {L"Bao_cao_do.txt", 10, L"SS", telex,
+         L"Bao_cao_dos.txt", "rename: Telex do + ss is dos"},
+        {L"DUKT_DSA_Dec_2026.xlsx", 12, moved, vni,
+         L"DUKT_DSA_Dec_2026.xlsx",
+         "rename: after moving the caret, 1 takes the tone off as before"},
+        {L"DUKT_DSA_Dec_2026.xlsx", 12, shifted, vni,
+         L"DUKT_DSA_Dec1_2026.xlsx", "rename: a Shift in between changes nothing"},
+    };
+    for (const Case& c : cases) {
+        fixture::Reset();
+        fixture::process_name = L"explorer.exe";
+        fixture::window_class = L"Edit";
+        fixture::config.input_method = c.method;
+        const HWND edit = ::CreateWindowExW(
+            0, L"Edit", c.name, WS_POPUP | ES_AUTOHSCROLL, 0, 0, 800, 40,
+            nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+        Expect(edit != nullptr, "rename: the Edit control is created");
+        if (!edit) return;
+        fixture::focus_window = edit;
+        fixture::edit_answers = true;  // no password character
+        ::SendMessageW(edit, EM_SETSEL, c.caret, c.caret);
+        {
+            Context context;
+            ImeOwner ime;
+            ime->host_process_name_ = L"explorer.exe";
+            ime->engine_.SetInputMethod(c.method);
+            ime->OnPushContext(&context);
+            for (const wchar_t* key = c.keys; *key; ++key) {
+                BOOL eaten = FALSE;
+                ime->OnTestKeyDown(&context, *key, 0, &eaten);
+                if (eaten) {
+                    ime->OnKeyDown(&context, *key, 0, &eaten);
+                }
+                if (eaten) continue;
+                if (*key == VK_LEFT || *key == VK_RIGHT) {
+                    ::SendMessageW(edit, WM_KEYDOWN, *key, 0);
+                } else if (*key >= L'0') {
+                    ::SendMessageW(edit, WM_CHAR, *key, 0);
+                }
+            }
+        }
+        wchar_t text[128] = {};
+        ::SendMessageW(edit, WM_GETTEXT, std::size(text),
+                       reinterpret_cast<LPARAM>(text));
+        const bool as_expected = std::wstring(text) == c.expected;
+        Expect(as_expected, c.message);
+        if (!as_expected) {
+            std::printf("    (got ");
+            for (const wchar_t* ch = text; *ch; ++ch) {
+                std::printf(*ch < 0x80 ? "%c" : "\\u%04X", static_cast<int>(*ch));
+            }
+            std::printf(")\n");
+        }
+        fixture::focus_window = nullptr;
+        ::DestroyWindow(edit);
+    }
+}
+
+// As much of Scintilla as TryScintillaReconversion asks for: a UTF-8 document
+// and a selection, both counted in bytes.
+namespace tiny_scintilla {
+inline std::string text;
+inline size_t start = 0;
+inline size_t end = 0;
+bool Continues(size_t at) {
+    return at < text.size() &&
+        (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80;
+}
+LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    size_t at = static_cast<size_t>(wparam);
+    switch (message) {
+        case 2006: return static_cast<LRESULT>(text.size());
+        case 2007: return at < text.size() ? text[at] : 0;
+        case 2137: return 65001;
+        case 2143: return static_cast<LRESULT>(start);
+        case 2145: return static_cast<LRESULT>(end);
+        case 2160:
+            start = at;
+            end = static_cast<size_t>(lparam);
+            return 0;
+        case 2170: {
+            const char* with = reinterpret_cast<const char*>(lparam);
+            text.replace(start, end - start, with);
+            start = end = start + std::strlen(with);
+            return 0;
+        }
+        case 2417:
+            if (at == 0) return 0;
+            do { --at; } while (at > 0 && Continues(at));
+            return static_cast<LRESULT>(at);
+        case 2418:
+            if (at >= text.size()) return static_cast<LRESULT>(text.size());
+            do { ++at; } while (Continues(at));
+            return static_cast<LRESULT>(at);
+    }
+    return ::DefWindowProcW(window, message, wparam, lparam);
+}
+}  // namespace tiny_scintilla
+
+// Notepad++: the same second press, where the caret is counted in bytes and
+// the toned word is longer than the plain one.
+void TestScintillaSecondPressTypesDigit() {
+    fixture::Reset();
+    fixture::process_name = L"notepad++.exe";
+    fixture::window_class = L"Scintilla";
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = tiny_scintilla::Proc;
+    window_class.hInstance = ::GetModuleHandleW(nullptr);
+    window_class.lpszClassName = L"NeokeyTinyScintilla";
+    ::RegisterClassW(&window_class);
+    const HWND editor = ::CreateWindowExW(
+        0, window_class.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr,
+        nullptr, window_class.hInstance, nullptr);
+    Expect(editor != nullptr, "Scintilla: the stand-in window is created");
+    if (!editor) return;
+    fixture::focus_window = editor;
+    fixture::edit_answers = true;  // no password character
+    {
+        Context context;
+        ImeOwner ime;
+        ime->host_process_name_ = L"notepad++.exe";
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+        ime->OnPushContext(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
+                   !ime->IsSecureInputContext(),
+               "Scintilla: the fixture is an ordinary field");
+        // "Việt Dec|_x": the letters before the word are two and three bytes.
+        tiny_scintilla::text = "Vi\xE1\xBB\x87t Dec_x";
+        tiny_scintilla::start = tiny_scintilla::end = 10;
+        Expect(ime->TryScintillaReconversion(L'1', false) &&
+                   ime->TryScintillaReconversion(L'1', true) &&
+                   tiny_scintilla::text == "Vi\xE1\xBB\x87t D\xC3\xA9" "c_x" &&
+                   tiny_scintilla::end == 11,
+               "Scintilla: Dec + 1 is the tone");
+        Expect(ime->TryScintillaReconversion(L'1', false) &&
+                   ime->TryScintillaReconversion(L'1', true) &&
+                   tiny_scintilla::text == "Vi\xE1\xBB\x87t Dec1_x" &&
+                   tiny_scintilla::start == 11 && tiny_scintilla::end == 11,
+               "Scintilla: Dec + 11 types the 1");
+        Expect(!ime->TryScintillaReconversion(L'1', false),
+               "Scintilla: the next 1 is left to be typed");
+    }
+    fixture::focus_window = nullptr;
+    ::DestroyWindow(editor);
+    ::UnregisterClassW(window_class.lpszClassName, window_class.hInstance);
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1347,6 +1523,8 @@ int main() {
     TestQueuedCommitKeepsKeys();
     TestExternalReconversionReachable();
     TestExternalReconversionLimitedToCompositionHosts();
+    TestExplorerRenameTypesDigit();
+    TestScintillaSecondPressTypesDigit();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

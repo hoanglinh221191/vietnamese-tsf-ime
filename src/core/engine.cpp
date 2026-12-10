@@ -3374,6 +3374,93 @@ std::optional<ReconversionEdit> BuildReconversionEdit(
     return edit;
 }
 
+void ReconversionRepeat::Remember(
+    std::wstring_view text,
+    size_t selection_start,
+    size_t selection_end,
+    wchar_t key,
+    InputMethod method,
+    const ReconversionEdit& edit,
+    const void* window,
+    std::uint64_t caret_after) {
+    Clear();
+    if (edit.key_typed_as_itself || key == 0 ||
+        (!rules::IsToneKey(key, method) &&
+         !rules::IsModificationKey(key, method)) ||
+        selection_start != selection_end ||
+        edit.selection_start != edit.selection_end ||
+        edit.start > selection_start || selection_start > edit.end ||
+        edit.end > text.length() ||
+        edit.selection_end > edit.replacement.length()) {
+        return;
+    }
+    const std::wstring_view before =
+        text.substr(edit.start, edit.end - edit.start);
+    const size_t caret_before = selection_start - edit.start;
+    const std::wstring_view after = edit.replacement;
+    // a, e, o, d and w are letters as often as marks. A key that went in as a
+    // letter is in the word already; the next one is a key like any other.
+    const bool only_added_itself =
+        after.length() == before.length() + 1 &&
+        after.substr(0, caret_before) == before.substr(0, caret_before) &&
+        after[caret_before] == key &&
+        after.substr(caret_before + 1) == before.substr(caret_before);
+    if (only_added_itself) {
+        return;
+    }
+    word_before_.assign(before);
+    word_after_.assign(after);
+    caret_before_ = caret_before;
+    caret_after_ = edit.selection_end;
+    key_ = rules::ToLower(key);
+    window_ = window;
+    host_caret_ = caret_after;
+}
+
+std::optional<ReconversionEdit> ReconversionRepeat::SecondPress(
+    std::wstring_view text,
+    size_t selection_start,
+    size_t selection_end,
+    wchar_t key,
+    const void* window,
+    std::uint64_t caret) const {
+    if (key_ == 0 || rules::ToLower(key) != key_ || window != window_ ||
+        caret != host_caret_ || selection_start != selection_end ||
+        selection_start > text.length() || selection_start < caret_after_) {
+        return std::nullopt;
+    }
+    const size_t start = selection_start - caret_after_;
+    const size_t end = start + word_after_.length();
+    if (end > text.length() ||
+        text.substr(start, word_after_.length()) != word_after_ ||
+        (start > 0 && rules::IsWordChar(text[start - 1])) ||
+        (end < text.length() && rules::IsWordChar(text[end]))) {
+        return std::nullopt;
+    }
+    ReconversionEdit edit;
+    edit.start = start;
+    edit.end = end;
+    edit.selection_start = caret_before_ + 1;
+    edit.selection_end = caret_before_ + 1;
+    edit.key_typed_as_itself = true;
+    // Sized once, so no growth leaves a freed copy of the word behind.
+    edit.replacement.reserve(word_before_.length() + 1);
+    edit.replacement.append(word_before_, 0, caret_before_);
+    edit.replacement.push_back(key);
+    edit.replacement.append(word_before_, caret_before_);
+    return edit;
+}
+
+void ReconversionRepeat::Clear() noexcept {
+    SecureErase(word_before_);
+    SecureErase(word_after_);
+    caret_before_ = 0;
+    caret_after_ = 0;
+    key_ = 0;
+    window_ = nullptr;
+    host_caret_ = 0;
+}
+
 // A word's letters with every mark taken off, in order.
 //
 // Built by asking which VNI keys would type the word and dropping the digits:

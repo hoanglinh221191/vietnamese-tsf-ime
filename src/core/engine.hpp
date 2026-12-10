@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +32,9 @@ struct ReconversionEdit {
     size_t selection_start = 0;
     size_t selection_end = 0;
     std::wstring replacement;
+    // The key pressed a second time: the word as it was, with the key typed
+    // into it as itself. See ReconversionRepeat.
+    bool key_typed_as_itself = false;
 };
 
 struct ReconversionCandidate {
@@ -403,6 +407,66 @@ std::optional<ReconversionEdit> BuildReconversionEdit(
     InputMethod method,
     bool truncated_left = false,
     bool truncated_right = false);
+
+// The same mark key pressed twice types the key.
+//
+// With a composition the second press is the engine's: "Dec" and 11 is Dec1.
+// The paths that rewrite a word in place - an Edit such as Explorer's rename
+// box, Scintilla, a host read through UI Automation - keep nothing between
+// keys, so the second press was read as a new key on a word that already had
+// the mark. 1 took the tone off again, the next 1 put it back, and there was
+// no way to type Dec10 into a file name: Dec, Déc, Dec, Déc. Telex had the
+// same with "do" and ss, and the mark keys gave the mark and the key, thư7.
+//
+// So the last word rewritten is remembered, and the same key pressed again
+// with the caret where the rewrite left it puts the word back as it was and
+// types the key after it. As it was, whatever the first press did: "Mục" and
+// 55 is Mục5, where the first 5 had taken the tone off.
+//
+// `window` and the caret are the host's own and only ever compared; the
+// caret may be counted in anything, so long as it is the same thing each time.
+class ReconversionRepeat {
+public:
+    ReconversionRepeat() = default;
+    ReconversionRepeat(const ReconversionRepeat&) = delete;
+    ReconversionRepeat& operator=(const ReconversionRepeat&) = delete;
+    ~ReconversionRepeat() { Clear(); }
+
+    // `edit` was written for `key` into `text`, whose selection was
+    // [selection_start, selection_end], and left the caret at `caret_after`.
+    // Forgets the word before. Nothing is remembered when the key only added
+    // itself ("b" and a is ba), when it replaced a selection, or when this was
+    // the second press already.
+    void Remember(
+        std::wstring_view text,
+        size_t selection_start,
+        size_t selection_end,
+        wchar_t key,
+        InputMethod method,
+        const ReconversionEdit& edit,
+        const void* window,
+        std::uint64_t caret_after);
+
+    // The edit for `key`, when it is that second press. nullopt otherwise.
+    std::optional<ReconversionEdit> SecondPress(
+        std::wstring_view text,
+        size_t selection_start,
+        size_t selection_end,
+        wchar_t key,
+        const void* window,
+        std::uint64_t caret) const;
+
+    void Clear() noexcept;
+
+private:
+    std::wstring word_before_;
+    std::wstring word_after_;
+    size_t caret_before_ = 0;  // inside word_before_
+    size_t caret_after_ = 0;   // inside word_after_
+    wchar_t key_ = 0;          // lower case; 0 when nothing is remembered
+    const void* window_ = nullptr;
+    std::uint64_t host_caret_ = 0;
+};
 
 // The keys that were actually typed for the word an address bar is holding.
 //

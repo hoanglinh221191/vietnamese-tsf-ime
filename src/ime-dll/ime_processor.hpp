@@ -876,6 +876,24 @@ private:
     // Kept across keys, unlike the pending fields above; cleared with the
     // native mode, which is set once on entering the box, not on every key.
     core::BrowserUrlTypedKeys browser_url_typed_keys_;
+    // The last word rewritten in place by TryExplorerEditReconversion,
+    // TryScintillaReconversion or TryUiaReconversion, so that the same key
+    // pressed again types itself. Any other key forgets it (NoteKeyOutcome).
+    core::ReconversionRepeat reconversion_repeat_;
+    // Set while the key that was just remembered is still being handled.
+    bool reconversion_repeat_is_this_key_ = false;
+    // The edit those three make for `ch`: the second press of the key, or
+    // core::BuildReconversionEdit. `host_caret` is the caret in the host's own
+    // count, as core::ReconversionRepeat wants it.
+    [[nodiscard]] std::optional<core::ReconversionEdit> InPlaceReconversionEdit(
+        std::wstring_view text, size_t selection_start, size_t selection_end,
+        wchar_t ch, HWND hwnd, std::uint64_t host_caret,
+        bool truncated_left = false, bool truncated_right = false) const;
+    // Called once that edit is in the host.
+    void NoteInPlaceReconversion(
+        std::wstring_view text, size_t selection_start, size_t selection_end,
+        wchar_t ch, const core::ReconversionEdit& edit, HWND hwnd,
+        std::uint64_t host_caret_after);
     core::InputMethod browser_url_pending_method_ =
         core::InputMethod::Telex;
     core::CorrectionLevel browser_url_pending_correction_level_ =

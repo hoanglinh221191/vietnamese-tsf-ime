@@ -6384,6 +6384,9 @@ void VietnameseIME::NoteKeyOutcome(
     if (IsModifierKey(wParam)) {
         return;
     }
+    if (!std::exchange(reconversion_repeat_is_this_key_, false)) {
+        reconversion_repeat_.Clear();
+    }
     last_key_in_document_ = LastKeyInDocument{
         pic, wParam == VK_BACK || wParam == VK_DELETE,
         eaten && IsValidCompositionKey(wParam, engine_.GetInputMethod())};
@@ -10917,6 +10920,30 @@ bool VietnameseIME::ProcessFakeBackspaceEditBackspace() {
 }
 
 
+std::optional<core::ReconversionEdit> VietnameseIME::InPlaceReconversionEdit(
+    std::wstring_view text, size_t selection_start, size_t selection_end,
+    wchar_t ch, HWND hwnd, std::uint64_t host_caret,
+    bool truncated_left, bool truncated_right) const {
+    std::optional<core::ReconversionEdit> second = reconversion_repeat_.SecondPress(
+        text, selection_start, selection_end, ch, hwnd, host_caret);
+    if (second) {
+        return second;
+    }
+    return core::BuildReconversionEdit(
+        text, selection_start, selection_end, ch, engine_.GetInputMethod(),
+        truncated_left, truncated_right);
+}
+
+void VietnameseIME::NoteInPlaceReconversion(
+    std::wstring_view text, size_t selection_start, size_t selection_end,
+    wchar_t ch, const core::ReconversionEdit& edit, HWND hwnd,
+    std::uint64_t host_caret_after) {
+    reconversion_repeat_.Remember(
+        text, selection_start, selection_end, ch, engine_.GetInputMethod(),
+        edit, hwnd, host_caret_after);
+    reconversion_repeat_is_this_key_ = true;
+}
+
 bool VietnameseIME::TryExplorerEditReconversion(wchar_t ch, bool apply) {
     if (ch == 0 || IsSecureInputContext() || !IsExplorerWin32EditFocused()) {
         return false;
@@ -10967,12 +10994,13 @@ bool VietnameseIME::TryExplorerEditReconversion(wchar_t ch, bool apply) {
         : 0;
     const size_t window_end = (std::min)(text.length(), selection_end + kWin32ReconversionContextChars);
     std::wstring window = text.substr(window_start, window_end - window_start);
-    std::optional<core::ReconversionEdit> edit = core::BuildReconversionEdit(
+    std::optional<core::ReconversionEdit> edit = InPlaceReconversionEdit(
         window,
         selection_start - window_start,
         selection_end - window_start,
         ch,
-        engine_.GetInputMethod(),
+        hwnd,
+        selection_end,
         window_start > 0,
         window_end < text.length());
 
@@ -10999,6 +11027,9 @@ bool VietnameseIME::TryExplorerEditReconversion(wchar_t ch, bool apply) {
         ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(edit->replacement.c_str()));
         ::SendMessageW(hwnd, EM_SETSEL, restore_start, restore_end);
         ResetDirectInlineState();
+        NoteInPlaceReconversion(
+            window, selection_start - window_start,
+            selection_end - window_start, ch, *edit, hwnd, restore_end);
     }
 
     SecureEraseString(edit->replacement);
@@ -11113,9 +11144,10 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
         return false;
     }
 
-    std::optional<core::ReconversionEdit> edit = core::BuildReconversionEdit(
-        *window, *selection_start_chars, *selection_end_chars, ch,
-        engine_.GetInputMethod(), window_start > 0, window_end < doc_length);
+    std::optional<core::ReconversionEdit> edit = InPlaceReconversionEdit(
+        *window, *selection_start_chars, *selection_end_chars, ch, hwnd,
+        static_cast<std::uint64_t>(sel_end), window_start > 0,
+        window_end < doc_length);
     const ErasedOnExit erase_edit([&] {
         if (edit) {
             SecureEraseString(edit->replacement);
@@ -11167,6 +11199,11 @@ bool VietnameseIME::TryScintillaReconversion(wchar_t ch, bool apply) {
             static_cast<LPARAM>(replace_start +
                                 static_cast<LRESULT>(*caret_end_bytes)));
         ResetDirectInlineState();
+        NoteInPlaceReconversion(
+            *window, *selection_start_chars, *selection_end_chars, ch, *edit,
+            hwnd,
+            static_cast<std::uint64_t>(
+                replace_start + static_cast<LRESULT>(*caret_end_bytes)));
     }
     return true;
 }
@@ -11230,9 +11267,10 @@ bool VietnameseIME::TryUiaReconversion(ITfContext* pic, wchar_t ch, bool apply) 
         return found_nothing();
     }
 
-    std::optional<core::ReconversionEdit> edit = core::BuildReconversionEdit(
-        focused.text, focused.selection_start, focused.selection_end, ch,
-        engine_.GetInputMethod());
+    HWND hwnd = GetBestFocusWindow();
+    std::optional<core::ReconversionEdit> edit = InPlaceReconversionEdit(
+        focused.text, focused.selection_start, focused.selection_end, ch, hwnd,
+        focused.selection_end);
     std::wstring rewritten;
     const ErasedOnExit erase_copies([&] {
         if (edit) {
@@ -11266,6 +11304,19 @@ bool VietnameseIME::TryUiaReconversion(ITfContext* pic, wchar_t ch, bool apply) 
         rewritten.append(focused.text, edit->end, kept_count);
         SendSyntheticEditBatch(erase_count, rewritten);
         ResetDirectInlineState();
+        // The caret ends up after everything typed, wherever the edit would
+        // have left it.
+        core::ReconversionEdit written;
+        written.start = edit->start;
+        written.end = focused.selection_end;
+        written.selection_start = rewritten.length();
+        written.selection_end = rewritten.length();
+        written.replacement = rewritten;
+        written.key_typed_as_itself = edit->key_typed_as_itself;
+        NoteInPlaceReconversion(
+            focused.text, focused.selection_start, focused.selection_end, ch,
+            written, hwnd, edit->start + rewritten.length());
+        SecureEraseString(written.replacement);
     }
     return true;
 }
@@ -11279,6 +11330,7 @@ void VietnameseIME::ClearSensitiveState(bool reset_composition) noexcept {
         ClearTelegramRawReplay();
     }
     ResetDirectInlineState();
+    reconversion_repeat_.Clear();
     pending_commit_caret_policy_ = CommitCaretPolicy::MoveToCompositionEnd;
     mouse_commit_pending_ = false;
     composition_commit_pending_ = false;
