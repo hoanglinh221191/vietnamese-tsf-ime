@@ -4810,7 +4810,8 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
         extra_info == static_cast<ULONG_PTR>(0xDEADC0DEu)) {
         LogUnreliableMarkerEcho(wParam, extra_info, synthetic_edit_echo_key);
         if (synthetic_edit_echo_key &&
-            extra_info != static_cast<ULONG_PTR>(0xDEADC0DEu)) {
+            extra_info != static_cast<ULONG_PTR>(0xDEADC0DEu) &&
+            !IsTelegramNativeTransactionMarker(extra_info)) {
             logger::LogFormat(
                 logger::Level::Warning,
                 L"Synthetic inline edit key 0x%02X passed through without marker "
@@ -6491,10 +6492,13 @@ void VietnameseIME::NoteLastKeyInDocument(
     last_key_in_document_ = key;
 }
 
+bool VietnameseIME::FocusIsChromium() {
+    return vn_ime::IsChromiumWindowClassName(
+        GetClassNameOrEmpty(GetBestFocusWindow()));
+}
+
 std::optional<size_t> VietnameseIME::CountCharsBeforeCaret(ITfContext* pic) {
-    if (!pic || IsSecureInputContext() ||
-        !vn_ime::IsChromiumWindowClassName(
-            GetClassNameOrEmpty(GetBestFocusWindow()))) {
+    if (!pic || IsSecureInputContext() || !FocusIsChromium()) {
         return std::nullopt;
     }
     ComPtr<EditSession> session;
@@ -6524,10 +6528,7 @@ bool VietnameseIME::TransitoryRewriteAllowed(
             key.kind, key.chars_before_caret, chars_before_caret,
             key.word_end, BaseLetterOf(word_end)),
         only_appends_key,
-        only_line_breaks_after &&
-            vn_ime::IsChromiumWindowClassName(
-                GetClassNameOrEmpty(GetBestFocusWindow())),
-        key.kind);
+        only_line_breaks_after && FocusIsChromium(), key.kind);
 }
 
 bool VietnameseIME::HostBoundaryStillInFlight(
@@ -7565,9 +7566,10 @@ void VietnameseIME::LogUnreliableMarkerEcho(
     }
     logger::LogFormat(
         logger::Level::Debug,
-        L"Emulator echo vk=0x%02X marker=%d counted=%d pending_bs=%zu pending_chars=%zu",
+        L"Injected key echo vk=0x%02X marker=%d counted=%d pending_bs=%zu pending_chars=%zu",
         vn_ime::LoggableVirtualKey(static_cast<UINT>(wParam)),
-        extra_info == static_cast<ULONG_PTR>(0xDEADC0DEu) ? 1 : 0,
+        extra_info == static_cast<ULONG_PTR>(0xDEADC0DEu) ||
+                IsTelegramNativeTransactionMarker(extra_info) ? 1 : 0,
         counted ? 1 : 0,
         synthetic_edit_echo_.pending_backspaces,
         synthetic_edit_echo_.pending_chars);
@@ -11701,6 +11703,14 @@ UINT VietnameseIME::SendTelegramBoundarySelectionSequence() noexcept {
 // pass them straight to the host; the keys carry the raw-replay marker, which
 // the sinks treat as typing. All of it is queued behind the key being handled
 // now and ahead of anything the user types next.
+//
+// Chromium hands the odd one back without its marker. In a WebView2 window 6
+// of 19 rewrites of "minh" lost it on the first of the four Backspaces: that
+// one was taken for the user's, took the h off the word being kept here, and
+// was answered with a Backspace of this service's own - behind the new word,
+// so "mình" came out mmìn. There every key sent is also counted off as it
+// returns, the ones that go out with the passive word's next edits included
+// (SyntheticEditEchoState).
 NativeResumeOutcome VietnameseIME::DispatchNativeResume() noexcept {
     if (!pending_native_resume_) {
         return NativeResumeOutcome::NoPlan;
@@ -11729,8 +11739,35 @@ NativeResumeOutcome VietnameseIME::DispatchNativeResume() noexcept {
     // Every keystroke whose press went counts, so a Backspace sent as one
     // event of two is known to have deleted.
     NativeResumeTally tally;
+    const bool counted = FocusIsChromium();
+    if (counted) {
+        synthetic_edit_echo_.CountEveryKey();
+    }
+    // Counted before it goes, and not after all if it never went. 0 stands for
+    // a character.
+    const auto expect_echo = [this, counted](WORD vk) {
+        if (!counted) {
+            return;
+        }
+        if (vk == 0 || vk == VK_BACK) {
+            synthetic_edit_echo_.Begin(
+                vk == 0 ? 0 : 1, vk == 0 ? 1 : 0, ::GetTickCount64());
+        } else {
+            synthetic_edit_echo_.BeginNativeKey(vk, ::GetTickCount64());
+        }
+    };
+    const auto forget_echo = [this, counted](WORD vk) {
+        if (!counted) {
+            return;
+        }
+        if (vk == 0 || vk == VK_BACK) {
+            synthetic_edit_echo_.Forget(vk == 0 ? 0 : 1, vk == 0 ? 1 : 0);
+        } else {
+            synthetic_edit_echo_.ForgetNativeKey(vk);
+        }
+    };
     // One marked press-and-release of a navigation or editing key.
-    const auto send_native = [&release_if_half_sent, &note_sent, &tally](WORD vk, DWORD extended) {
+    const auto send_native = [&](WORD vk, DWORD extended) {
         INPUT inputs[2]{};
         for (INPUT& input : inputs) {
             input.type = INPUT_KEYBOARD;
@@ -11739,9 +11776,13 @@ NativeResumeOutcome VietnameseIME::DispatchNativeResume() noexcept {
             input.ki.dwExtraInfo = kTelegramNativeTransactionMarker;
         }
         inputs[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        expect_echo(vk);
         const UINT sent = ::SendInput(2, inputs, sizeof(INPUT));
         note_sent(2, sent);
         release_if_half_sent(sent, inputs);
+        if (!PairPressReachedHost(sent)) {
+            forget_echo(vk);
+        }
         return tally.Note(PairPressReachedHost(sent), sent == 2);
     };
 
@@ -11785,9 +11826,13 @@ NativeResumeOutcome VietnameseIME::DispatchNativeResume() noexcept {
                 input.ki.dwExtraInfo = kTelegramNativeTransactionMarker;
             }
             inputs[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+            expect_echo(0);
             const UINT sent_records = ::SendInput(2, inputs, sizeof(INPUT));
             note_sent(2, sent_records);
             release_if_half_sent(sent_records, inputs);
+            if (!PairPressReachedHost(sent_records)) {
+                forget_echo(0);
+            }
             // The character stays in these until the next one, or after the
             // last one for good, as SendTelegramRawReplayKey also clears its.
             SecureZeroMemory(inputs, sizeof(inputs));

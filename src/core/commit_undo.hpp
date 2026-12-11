@@ -330,7 +330,8 @@ struct SyntheticEditEchoState {
     // on the odd one. MuMu Player and IntelliJ do that with Backspace: a key
     // that came back marked proves nothing about the next, so the marker never
     // confirms and every injected key - marked or not - is counted off as it
-    // returns. See fake_backspace::LosesInjectedKeyMarker.
+    // returns. See fake_backspace::LosesInjectedKeyMarker. Chromium is found
+    // out by its window instead; see CountEveryKey.
     bool marker_unreliable = false;
     // Identity of the keystroke that last drained the echo.
     bool has_last_consumed = false;
@@ -358,6 +359,13 @@ struct SyntheticEditEchoState {
         if (pending_chars == 0) {
             deadline_tick = 0;
         }
+    }
+
+    // From here on the marker proves nothing in this host, whatever it has
+    // proved so far.
+    void CountEveryKey() noexcept {
+        marker_unreliable = true;
+        marker_confirmed = false;
     }
 
     // Drops whatever is left of an expired echo, so a fresh edit never inherits

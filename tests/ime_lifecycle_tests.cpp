@@ -65,6 +65,9 @@ inline unsigned automation_requests = 0;
 inline bool window_visible = false;
 inline bool edit_answers = false;
 inline int held_key = 0;
+// When set, SendInput delivers: the keys are kept here for the test to hand
+// back, and do not count as input dispatched by a test.
+inline std::vector<INPUT>* delivered_input = nullptr;
 inline DWORD edit_selection_start = 0;
 inline DWORD edit_selection_end = 0;
 inline DWORD_PTR edit_password_char = 0;
@@ -88,6 +91,7 @@ void Reset() {
     automation_requests = 0;
     window_visible = edit_answers = false;
     held_key = 0;
+    delivered_input = nullptr;
     edit_selection_start = edit_selection_end = 0;
     edit_password_char = 0;
     focus_window = nullptr;
@@ -163,7 +167,12 @@ LRESULT WINAPI SendMessageTimeoutW(HWND, UINT message, WPARAM wparam, LPARAM lpa
     }
     return 0;
 }
-UINT WINAPI SendInput(UINT, LPINPUT, int) { ++input_requests; ++total_input_or_message_requests; return 0; }
+UINT WINAPI SendInput(UINT count, LPINPUT inputs, int) {
+    if (delivered_input) {
+        delivered_input->insert(delivered_input->end(), inputs, inputs + count);
+        return count;
+    }
+    ++input_requests; ++total_input_or_message_requests; return 0; }
 BOOL WINAPI PostMessageW(HWND, UINT, WPARAM, LPARAM) { ++message_requests; ++total_input_or_message_requests; return FALSE; }
 UINT_PTR WINAPI SetTimer(HWND, UINT_PTR, UINT, TIMERPROC) { return 0; }
 BOOL WINAPI KillTimer(HWND, UINT_PTR) { return TRUE; }
@@ -1662,6 +1671,61 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
     }
 }
 
+// "minh" and 2 in Chromium goes out as four Backspaces and "m\u00ECnh", and one
+// of them may come back without its marker. Taken for the user's, the first
+// Backspace took the h off the word and was answered with another one, behind
+// the new word: mm\u00ECn. Whichever key loses its marker, all of them are the
+// host's, and the Backspace the user presses next is not.
+void TestRewriteSurvivesLostMarker() {
+    constexpr int kAllMarked = -1;
+    constexpr int kNoneMarked = 8;
+    for (int lost = kAllMarked; lost <= kNoneMarked; ++lost) {
+        fixture::Reset();
+        fixture::process_name = L"msedgewebview2.exe";
+        fixture::window_class = L"Chrome_WidgetWin_1";
+        fixture::config.input_method = vn_ime::core::InputMethod::VNI;
+        std::vector<INPUT> sent;
+        fixture::delivered_input = &sent;
+        TextContext context;
+        ImeOwner ime;
+        ime->host_process_name_ = L"msedgewebview2.exe";
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+        ime->OnPushContext(&context);
+        // An edit before this one brought its marker back.
+        ime->synthetic_edit_echo_.NoteMarkerSeen(VK_BACK);
+        context.Show(L"xin cho minh| nh\u00E9\n");
+        BOOL eaten = FALSE;
+        ime->OnKeyDown(&context, L'2', 0, &eaten);
+        Expect(eaten && sent.size() == 16 &&
+                   ime->engine_.GetDisplayString() == L"m\u00ECnh",
+               "lost marker: minh + 2 goes out as eight keys");
+        const std::vector<INPUT> rewrite = sent;
+        sent.clear();
+        bool all_to_host = true;
+        for (int i = 0; i < static_cast<int>(rewrite.size() / 2); ++i) {
+            const KEYBDINPUT& key = rewrite[static_cast<size_t>(i) * 2].ki;
+            const bool marked = lost != i && lost != kNoneMarked;
+            fixture::extra_info =
+                marked ? static_cast<LPARAM>(key.dwExtraInfo) : 0;
+            fixture::tick += 1;
+            eaten = TRUE;
+            ime->OnKeyDown(&context, key.wVk ? key.wVk : VK_PACKET, 1, &eaten);
+            all_to_host = all_to_host && !eaten;
+        }
+        fixture::extra_info = 0;
+        const bool kept = all_to_host && sent.empty() &&
+            ime->engine_.GetDisplayString() == L"m\u00ECnh";
+        Expect(kept, "lost marker: the rewrite's keys all reach the host");
+        if (!kept) std::printf("    (key %d without its marker)\n", lost);
+
+        fixture::tick += 5;
+        ime->OnKeyDown(&context, VK_BACK, 1, &eaten);
+        Expect(eaten && ime->engine_.GetDisplayString() == L"m\u00ECn",
+               "lost marker: the user's own Backspace is still the user's");
+        fixture::delivered_input = nullptr;
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1693,6 +1757,7 @@ int main() {
     TestExplorerRenameTypesDigit();
     TestScintillaSecondPressTypesDigit();
     TestSuggestionBeforeCaretIsLeftAlone();
+    TestRewriteSurvivesLostMarker();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

@@ -11897,6 +11897,32 @@ void test_fake_backspace_and_coreldraw_compatibility() {
         assert_true(mumu.pending_backspaces == 1,
                     "One keystroke reported to both sinks drains the echo once");
 
+        // Chromium proves the marker on one edit and loses it on a later one:
+        // "mình" typed back over "minh" came out mmìn.
+        vn_ime::SyntheticEditEchoState chromium;
+        const auto down_sink = vn_ime::EchoSink::KeyDown;
+        chromium.Begin(1, 1, t);
+        chromium.NoteMarkerSeen(VK_BACK);
+        assert_true(chromium.marker_confirmed,
+                    "The marker proved itself on an earlier edit");
+        chromium.Clear();
+        chromium.CountEveryKey();
+        for (int i = 0; i < 4; ++i) chromium.Begin(1, 0, t + 500);
+        for (int i = 0; i < 4; ++i) chromium.Begin(0, 1, t + 500);
+        bool all_ours = true;
+        for (int i = 0; i < 4; ++i) {
+            all_ours = all_ours &&
+                chromium.Consume(VK_BACK, bs_lparam, t + 504, down_sink);
+        }
+        for (int i = 0; i < 4; ++i) {
+            all_ours = all_ours &&
+                chromium.Consume(VK_PACKET, 1, t + 505, down_sink);
+        }
+        assert_true(all_ours && !chromium.IsPending(t + 505),
+                    "All eight keys of the rewrite are known, marked or not");
+        assert_true(!chromium.Consume(VK_BACK, bs_lparam, t + 510, down_sink),
+                    "A Backspace right after them is the user's");
+
         // A real Backspace within 40 ms of the echo: the first sink lets it
         // through, and the second must not then take it for the echo's own
         // trailing report - the host would delete a letter the engine kept.

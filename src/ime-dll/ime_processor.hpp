@@ -1050,6 +1050,8 @@ private:
     };
     std::optional<NativeResumePlan> pending_native_resume_;
     NativeResumeOutcome DispatchNativeResume() noexcept;
+    // Whether the window with the keyboard is Chromium's.
+    static bool FocusIsChromium();
     // Set the first time this host refuses injected input (SendInput sends
     // nothing), and kept for the life of the service in this thread: no word
     // is rewritten with real keys here again. See IsInjectedInputRefused.
