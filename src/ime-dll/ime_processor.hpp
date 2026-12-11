@@ -1089,17 +1089,26 @@ private:
         ULONGLONG tick = 0;
     };
     std::optional<HostBoundaryHandedOn> host_boundary_handed_on_;
-    // The last real key that is not a modifier, and in which document. See
-    // vn_ime::AppendOnlyReconversionAllowed. The context is compared, never
-    // used.
+    // The last real key that typed, deleted or moved anything, and in which
+    // document. See vn_ime::LastKeyWroteWordBeforeCaret. The context is
+    // compared, never used.
     struct LastKeyInDocument {
         ITfContext* context = nullptr;
-        bool edited_back = false;  // Backspace or Delete
-        bool typed_word = false;   // a letter this service took for a word
+        vn_ime::LastKeyInText kind = vn_ime::LastKeyInText::Other;
+        // EditedBack: how much text stood before the caret as the key came.
+        std::optional<size_t> chars_before_caret;
+        // TypedWord: the letter its word then ended in, without its marks.
+        wchar_t word_end = 0;
     };
     std::optional<LastKeyInDocument> last_key_in_document_;
-    [[nodiscard]] bool AppendOnlyReconversionAllowed(
-        ITfContext* pic) const noexcept;
+    void NoteLastKeyInDocument(
+        ITfContext* pic, WPARAM wParam, wchar_t translated, bool eaten);
+    // Asked of Chromium only, and up to kReconversionContextChars.
+    std::optional<size_t> CountCharsBeforeCaret(ITfContext* pic);
+    // Whether a key may rewrite the word that ends at the caret.
+    [[nodiscard]] bool TransitoryRewriteAllowed(
+        ITfContext* pic, size_t chars_before_caret, wchar_t word_end,
+        bool only_line_breaks_after, bool only_appends_key) const;
     // Called as a key sink lets go of a real key: `eaten` or left to the host.
     void NoteKeyOutcome(
         ITfContext* pic, WPARAM wParam, LPARAM lParam, bool eaten);

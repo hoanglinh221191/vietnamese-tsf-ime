@@ -2,6 +2,7 @@
 
 #include <inputscope.h>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -360,20 +361,72 @@ inline bool ReconversionOnlyAppendsKey(
            replacement.back() == key;
 }
 
-// Whether such a reconversion still goes ahead in a transitory store, where
-// it is real keys: Backspaces over the word, then the word typed back. It is
-// how a word the user came back to goes on ("vơi", Backspace, then i1 is
-// với, not vơí), so it is kept where the word before the caret is known to
-// be the user's: the last key in this document was a Backspace or Delete, or
-// a letter this service took for the word being typed. Anywhere else the
-// text there may be the page's own. ChatGPT reports its suggested reply as
-// text before the caret: t was taken for the end of its last word "nhé", the
-// first Backspace dismissed the suggestion, and nhét was typed into the empty
-// box instead of t.
-inline constexpr bool AppendOnlyReconversionAllowed(
-    bool same_document, bool last_key_edited_back,
-    bool last_key_typed_word) noexcept {
-    return same_document && (last_key_edited_back || last_key_typed_word);
+// The word before the caret in a transitory store may be the page's own.
+// ChatGPT draws the reply it suggests inside its empty message box, and the
+// store reports it as text with the caret after it, the same as a box holding
+// that text ("viết tiếp cho minh": 18 characters before the caret, one line
+// break after, either way). A reconversion there is real keys - Backspaces
+// over the word, then the word typed back - and the first of them dismisses
+// the suggestion: t to start a message became nhét after "nhé", 2 became mình
+// after "minh". Nothing in the store tells the two apart, so the last real key
+// in that document is asked whose word it is.
+enum class LastKeyInText : unsigned char {
+    Other,          // Enter, Space, punctuation, a digit; or no key there yet
+    EditedBack,     // Backspace or Delete
+    TypedWord,      // a letter or mark of a word this service had open
+    MovedOrPasted,  // an arrow, Home, End, Page Up or Down; Tab; Ctrl+V
+};
+
+// How far ahead of the store the keys may be: a letter typed right before the
+// Backspace may not have been in the text yet when the text was measured.
+inline constexpr size_t kCharsBeforeCaretSlack = 2;
+
+// Whether that key shows the word before the caret to be one the user wrote.
+//
+// A letter does, while the word still ends in the letter it left there: a
+// message sent with the mouse leaves no key behind it, and the suggestion that
+// follows ends as it likes. A deletion does, while the text before the caret
+// is no longer than it was: a box emptied with Backspace shows the suggestion
+// again, and that is text nobody typed. What could not be found out - no
+// length, no letter - is not held against the word.
+inline constexpr bool LastKeyWroteWordBeforeCaret(
+    LastKeyInText last_key,
+    std::optional<size_t> chars_before_caret_then,
+    size_t chars_before_caret_now,
+    wchar_t word_end_then, wchar_t word_end_now) noexcept {
+    switch (last_key) {
+        case LastKeyInText::EditedBack:
+            return !chars_before_caret_then ||
+                   chars_before_caret_now <=
+                       *chars_before_caret_then + kCharsBeforeCaretSlack;
+        case LastKeyInText::TypedWord:
+            return word_end_then == 0 || word_end_then == word_end_now;
+        default:
+            return false;
+    }
+}
+
+// Whether a key that would rewrite the word before the caret does so, in a
+// transitory store with the caret at the end of that word.
+//
+// A key that only adds itself to the word (ReconversionOnlyAppendsKey) shows
+// the same when simply typed, so it rewrites only a word the user is known to
+// have written: "vơi", Backspace, then i1 is với, not vơí. A mark key has no
+// other way to its result, so it is declined only where a suggestion can be:
+// in Chromium, at the very end of the text. Moving the caret or pasting there
+// is enough to make the text the user's - Tab and Right are also the keys that
+// accept a suggestion.
+inline constexpr bool TransitoryRewriteAllowed(
+    bool word_is_the_users, bool only_appends_key, bool at_end_of_chromium_text,
+    LastKeyInText last_key) noexcept {
+    if (word_is_the_users) {
+        return true;
+    }
+    if (only_appends_key) {
+        return false;
+    }
+    return !at_end_of_chromium_text ||
+           last_key == LastKeyInText::MovedOrPasted;
 }
 
 enum class BrowserUrlKeyAction : unsigned char {

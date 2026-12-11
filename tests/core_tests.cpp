@@ -14192,13 +14192,15 @@ void test_vni_digit_without_word() {
 // ChatGPT: a long suggested reply ending in "nhé", and t typed to start a new
 // message came out nhét. The suggestion is reported as text before the
 // caret, so t was taken for the end of "nhé" and the word was typed again
-// with real keys - whose first Backspace dismissed the suggestion. A key that
-// only adds itself to the word is now typed as it is, unless the word is
-// known to be the user's.
+// with real keys - whose first Backspace dismissed the suggestion. The same
+// with one ending in "minh" and 2, typed to start a message: mình. Such a key
+// is now typed as it is, unless the word is known to be the user's.
 void test_append_only_reconversion() {
     std::cout << "\nRunning test_append_only_reconversion..." << std::endl;
-    using vn_ime::AppendOnlyReconversionAllowed;
+    using vn_ime::LastKeyInText;
+    using vn_ime::LastKeyWroteWordBeforeCaret;
     using vn_ime::ReconversionOnlyAppendsKey;
+    using vn_ime::TransitoryRewriteAllowed;
 
     const auto candidate = [](std::wstring_view word, wchar_t key,
                               InputMethod method) {
@@ -14222,15 +14224,55 @@ void test_append_only_reconversion() {
     assert_true(!ReconversionOnlyAppendsKey(L"nhé", nhet, L't', false),
                 "The caret inside the word: not an append at the end");
 
-    // When the append still goes ahead.
-    assert_true(AppendOnlyReconversionAllowed(true, true, false),
-                "Backspaced into the word (vơi, Backspace, i1 is với): kept");
-    assert_true(AppendOnlyReconversionAllowed(true, false, true),
-                "The word was being typed here: kept");
-    assert_true(!AppendOnlyReconversionAllowed(true, false, false),
-                "After Enter, a click, nothing typed: the text may be the page's");
-    assert_true(!AppendOnlyReconversionAllowed(false, true, true),
-                "The last key went to another document");
+    // Whose word the last key shows it to be. The suggestion measured in
+    // Chromium 158 is 18 characters, all of them before the caret.
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::EditedBack, size_t{13}, 12, 0, L'h'),
+                "Backspaced into the word: the user's");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::EditedBack, size_t{32}, 32, 0, L'h'),
+                "A long text, as much before the caret as is ever read");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::EditedBack, size_t{2}, 3, 0, L'h'),
+                "A letter typed just before the Backspace had not arrived yet");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::EditedBack, std::nullopt, 18, 0, L'h'),
+                "The length could not be read: taken as before");
+    assert_true(!LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::EditedBack, size_t{1}, 18, 0, L'h'),
+                "The box was emptied, and text nobody typed is there");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::TypedWord, std::nullopt, 12, L'h', L'h'),
+                "The word was being typed here");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::TypedWord, std::nullopt, 12, 0, L'h'),
+                "Typed here, the letter not known: taken as before");
+    assert_true(!LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::TypedWord, std::nullopt, 18, L'n', L'h'),
+                "Sent with the mouse: the suggestion ends in another letter");
+    assert_true(!LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::Other, std::nullopt, 18, 0, L'h') &&
+                    !LastKeyWroteWordBeforeCaret(
+                        LastKeyInText::MovedOrPasted, std::nullopt, 18, 0, L'h'),
+                "After Enter, an arrow, nothing typed: not shown to be");
+
+    // What that lets a key do.
+    for (const LastKeyInText key :
+         {LastKeyInText::Other, LastKeyInText::MovedOrPasted}) {
+        assert_true(TransitoryRewriteAllowed(true, true, true, key) &&
+                        TransitoryRewriteAllowed(true, false, true, key),
+                    "The user's own word is rewritten");
+        assert_true(!TransitoryRewriteAllowed(false, true, false, key),
+                    "nhé and t, not known to be typed: the t is typed");
+        assert_true(TransitoryRewriteAllowed(false, false, false, key),
+                    "A mark key with text after the caret, or outside Chromium");
+    }
+    assert_true(!TransitoryRewriteAllowed(
+                    false, false, true, LastKeyInText::Other),
+                "minh and 2 at the end of the text after Enter: the 2 is typed");
+    assert_true(TransitoryRewriteAllowed(
+                    false, false, true, LastKeyInText::MovedOrPasted),
+                "The suggestion accepted with Tab, or the caret moved there");
 }
 
 // Review of 27/11 (L1, L3, L4): a final consonant after a closed rhyme, a stop

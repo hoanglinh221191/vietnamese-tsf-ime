@@ -64,6 +64,7 @@ inline unsigned automation_requests = 0;
 // every message fails, as it does for the made-up handles of a real call.
 inline bool window_visible = false;
 inline bool edit_answers = false;
+inline int held_key = 0;
 inline DWORD edit_selection_start = 0;
 inline DWORD edit_selection_end = 0;
 inline DWORD_PTR edit_password_char = 0;
@@ -86,6 +87,7 @@ void Reset() {
     extra_info = 0;
     automation_requests = 0;
     window_visible = edit_answers = false;
+    held_key = 0;
     edit_selection_start = edit_selection_end = 0;
     edit_password_char = 0;
     focus_window = nullptr;
@@ -112,7 +114,9 @@ int WINAPI GetClassNameW(HWND, LPWSTR output, int size) {
 }
 HWND WINAPI GetParent(HWND) { return nullptr; }
 HWND WINAPI GetAncestor(HWND window, UINT) { return window; }
-SHORT WINAPI GetKeyState(int) { return 0; }
+SHORT WINAPI GetKeyState(int key) {
+    return key == held_key ? static_cast<SHORT>(0x8000) : 0;
+}
 SHORT WINAPI GetAsyncKeyState(int) { return 0; }
 BOOL WINAPI GetKeyboardState(PBYTE state) { ZeroMemory(state, 256); return TRUE; }
 HKL WINAPI GetKeyboardLayout(DWORD) { return reinterpret_cast<HKL>(0x04090409); }
@@ -347,7 +351,7 @@ struct ScopeProperty final : ITfReadOnlyProperty {
     HRESULT STDMETHODCALLTYPE GetContext(ITfContext**) override { return E_NOTIMPL; }
 };
 
-struct Range final : ITfRange {
+struct Range : ITfRange {
     MOCK_REFS
     ITfContext* owner = nullptr;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
@@ -379,7 +383,7 @@ struct Range final : ITfRange {
     HRESULT STDMETHODCALLTYPE GetContext(ITfContext** output) override { *output = owner; if (owner) owner->AddRef(); return owner ? S_OK : E_FAIL; }
 };
 
-struct Context final : ITfContext {
+struct Context : ITfContext {
     MOCK_REFS
     ScopeProperty property;
     Range range;
@@ -435,6 +439,69 @@ struct Context final : ITfContext {
     HRESULT STDMETHODCALLTYPE EnumProperties(IEnumTfProperties**) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetDocumentMgr(ITfDocumentMgr** output) override { *output = nullptr; return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE CreateRangeBackup(TfEditCookie, ITfRange*, ITfRangeBackup**) override { return E_NOTIMPL; }
+};
+
+// A document with text in it and a caret, read the way Chromium's is: the
+// store says it holds only what is near the caret.
+struct TextContext final : Context {
+    std::wstring text;
+    size_t caret = 0;
+    bool transitory = true;
+
+    struct TextRange final : Range {
+        TextContext& document;
+        size_t start;
+        size_t end;
+        TextRange(TextContext& of, size_t from, size_t to)
+            : document(of), start(from), end(to) { owner = &of; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const ULONG left = --refs;
+            if (left == 0) delete this;
+            return left;
+        }
+        static LONG Move(size_t& at, LONG by, size_t size) {
+            const LONG from = static_cast<LONG>(at);
+            const LONG to = (std::clamp)(from + by, 0L, static_cast<LONG>(size));
+            at = static_cast<size_t>(to);
+            return to - from;
+        }
+        HRESULT STDMETHODCALLTYPE GetText(TfEditCookie, DWORD, WCHAR* output, ULONG size, ULONG* count) override {
+            *count = (std::min)(size, static_cast<ULONG>(end - start));
+            std::copy_n(document.text.data() + start, *count, output);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie, LONG by, LONG* moved, const TF_HALTCOND*) override {
+            *moved = Move(start, by, document.text.size());
+            end = (std::max)(start, end);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie, LONG by, LONG* moved, const TF_HALTCOND*) override {
+            *moved = Move(end, by, document.text.size());
+            start = (std::min)(start, end);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE IsEmpty(TfEditCookie, BOOL* empty) override { *empty = start == end; return S_OK; }
+        HRESULT STDMETHODCALLTYPE Collapse(TfEditCookie, TfAnchor to) override {
+            (to == TF_ANCHOR_START ? end : start) = to == TF_ANCHOR_START ? start : end;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE Clone(ITfRange** output) override {
+            *output = new TextRange(document, start, end); return S_OK;
+        }
+    };
+
+    HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG count, TF_SELECTION* selection, ULONG* fetched) override {
+        *fetched = count ? 1 : 0;
+        if (count) {
+            selection->range = new TextRange(*this, caret, caret);
+            selection->style = {TF_AE_NONE, FALSE};
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) override {
+        *status = {}; status->dwStaticFlags = transitory ? TS_SS_TRANSITORY : 0; return S_OK;
+    }
+    void Show(std::wstring_view value) { text = value; caret = text.find(L'|'); text.erase(caret, 1); }
 };
 
 struct Document final : ITfDocumentMgr {
@@ -1495,6 +1562,106 @@ void TestScintillaSecondPressTypesDigit() {
     ::UnregisterClassW(window_class.lpszClassName, window_class.hInstance);
 }
 
+// ChatGPT's suggested reply, "... minh", is text before the caret to the
+// store, and 2 typed to start a message came out mình. Each case: the last
+// key, what the box held as it was pressed, what it shows afterwards, and
+// whether the key typed next goes to the word before the caret.
+void TestSuggestionBeforeCaretIsLeftAlone() {
+    const auto vni = vn_ime::core::InputMethod::VNI;
+    const auto telex = vn_ime::core::InputMethod::Telex;
+    constexpr wchar_t kSuggestion[] = L"vi\u1EBFt ti\u1EBFp cho minh|\n";
+    constexpr wchar_t kOwnText[] = L"xin cho minh|\n\n";
+    struct Case {
+        WPARAM last_key;          // 0: none in this document yet
+        int held_key;
+        const wchar_t* before;    // "|" is the caret
+        const wchar_t* after;
+        wchar_t key;
+        vn_ime::core::InputMethod method;
+        bool rewrites;
+        const char* message;
+        const wchar_t* typed = L"";  // the keys of the word being typed
+        const wchar_t* window = L"Chrome_WidgetWin_1";
+    };
+    const Case cases[] = {
+        {0, 0, L"|", kSuggestion, L'2', vni, false,
+         "suggestion: 2 is a 2 in a box just clicked"},
+        {VK_RETURN, 0, L"cam on|", kSuggestion, L'2', vni, false,
+         "suggestion: 2 is a 2 after a message sent with Enter"},
+        {VK_RETURN, 0, L"cam on|", kSuggestion, L'f', telex, false,
+         "suggestion: Telex f is an f"},
+        {'N', 0, L"cam o|", kSuggestion, L'2', vni, false,
+         "suggestion: 2 is a 2 after a message sent with the mouse", L"on"},
+        {VK_BACK, 0, L"a|\n", kSuggestion, L'2', vni, false,
+         "suggestion: 2 is a 2 after the box was emptied with Backspace"},
+        {VK_BACK, VK_CONTROL, kOwnText, kSuggestion, L'2', vni, false,
+         "suggestion: 2 is a 2 after the box was emptied with Ctrl+Backspace"},
+        {VK_RETURN, 0, L"cam on|", L"nh\u00E9|\n", L't', vni, false,
+         "suggestion: t is a t after a word it could end"},
+        {VK_BACK, 0, L"a|\n", L"cho t\u00F4i nh\u00E9|\n", L't', vni, false,
+         "suggestion: t is a t after the box was emptied"},
+
+        {VK_BACK, 0, L"xin cho minhh|\n\n", kOwnText, L'2', vni, true,
+         "own text: minhh, Backspace, 2 is the tone"},
+        {VK_BACK, 0, L"v\u01A1i|\n", L"v\u01A1|\n", L'i', vni, true,
+         "own text: Backspace, then a letter goes on with the word"},
+        {'H', 0, L"xin cho min|\n\n", kOwnText, L'2', vni, true,
+         "own text: the word just typed, after a click", L"minh"},
+        {'6', 0, L"xin co|\n", L"xin c\u00F4|\n", L'1', vni, true,
+         "own text: a marked letter is the letter it was", L"co6"},
+        {VK_RIGHT, 0, kSuggestion, kSuggestion, L'2', vni, true,
+         "own text: the suggestion accepted with Right"},
+        {VK_TAB, 0, kSuggestion, kSuggestion, L'2', vni, true,
+         "own text: the suggestion accepted with Tab"},
+        {'V', VK_CONTROL, L"|\n", kOwnText, L'2', vni, true,
+         "own text: pasted"},
+        {0, 0, L"|", L"xin cho minh| nh\u00E9\n", L'2', vni, true,
+         "own text: clicked into, with text after the caret"},
+        {0, 0, L"|", L"xin cho minh|\n\nc\u1EA3m \u01A1n", L'2', vni, true,
+         "own text: clicked into, at the end of a line that is not the last"},
+        {0, 0, L"|", L"minh|", L'2', vni, true,
+         "own text: another transitory host is as before", L"", L"CDRWnd"},
+    };
+    for (const Case& c : cases) {
+        fixture::Reset();
+        fixture::process_name = L"chatgpt.exe";
+        fixture::window_class = c.window;
+        fixture::config.input_method = c.method;
+        TextContext context;
+        ImeOwner ime;
+        ime->host_process_name_ = L"chatgpt.exe";
+        ime->engine_.SetInputMethod(c.method);
+        ime->OnPushContext(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
+                   !ime->IsSecureInputContext(),
+               "suggestion: the fixture is an ordinary field");
+        context.Show(c.before);
+        if (*c.typed) {
+            // The word as the composition held it when a click ended it.
+            for (const wchar_t* ch = c.typed; *ch; ++ch) {
+                ime->engine_.ProcessKey(*ch);
+            }
+            ime->NoteKeyOutcome(&context, c.last_key, 0, true);
+            ime->engine_.Clear();
+        } else if (c.last_key != 0) {
+            fixture::held_key = c.held_key;
+            BOOL eaten = TRUE;
+            ime->OnTestKeyDown(&context, c.last_key, 0, &eaten);
+            Expect(!eaten, "suggestion: the key before goes to the host");
+            fixture::held_key = 0;
+        }
+        fixture::tick += 1000;
+        context.Show(c.after);
+        Expect(ime->TryReconversion(&context, c.key, false) == c.rewrites,
+               c.message);
+        if (c.method == vni && c.key == L'2') {
+            BOOL eaten = FALSE;
+            ime->OnTestKeyDown(&context, c.key, 0, &eaten);
+            Expect((eaten != FALSE) == c.rewrites, c.message);
+        }
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1525,6 +1692,7 @@ int main() {
     TestExternalReconversionLimitedToCompositionHosts();
     TestExplorerRenameTypesDigit();
     TestScintillaSecondPressTypesDigit();
+    TestSuggestionBeforeCaretIsLeftAlone();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);
