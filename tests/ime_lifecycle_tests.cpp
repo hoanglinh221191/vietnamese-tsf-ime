@@ -1580,6 +1580,8 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
     const auto telex = vn_ime::core::InputMethod::Telex;
     constexpr wchar_t kSuggestion[] = L"vi\u1EBFt ti\u1EBFp cho minh|\n";
     constexpr wchar_t kOwnText[] = L"xin cho minh|\n\n";
+    constexpr wchar_t kSuggestionMinh[] =
+        L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh|\n";
     struct Case {
         WPARAM last_key;          // 0: none in this document yet
         int held_key;
@@ -1609,6 +1611,15 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
          "suggestion: t is a t after a word it could end"},
         {VK_BACK, 0, L"a|\n", L"cho t\u00F4i nh\u00E9|\n", L't', vni, false,
          "suggestion: t is a t after the box was emptied"},
+        {'2', 0, L"xin cho m\u00ECnh|\n\n", kSuggestionMinh, L'1', vni, false,
+         "suggestion: 1 is a 1 after a message ending in the same word",
+         L"minh2"},
+        {'H', 0, L"ch\u00E0o anh|\n\n", kSuggestionMinh, L'1', vni, false,
+         "suggestion: 1 is a 1 after a message ending in the same letter",
+         L"anh"},
+        {'H', 0, L"cho m\u00ECn|\n\n", kSuggestionMinh, L'1', vni, false,
+         "suggestion: the same last words in front are not the same text",
+         L"minh2"},
 
         {VK_BACK, 0, L"xin cho minhh|\n\n", kOwnText, L'2', vni, true,
          "own text: minhh, Backspace, 2 is the tone"},
@@ -1616,6 +1627,11 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
          "own text: Backspace, then a letter goes on with the word"},
         {'H', 0, L"xin cho min|\n\n", kOwnText, L'2', vni, true,
          "own text: the word just typed, after a click", L"minh"},
+        {'2', 0, L"xin cho m\u00ECnh|\n\n", L"xin cho m\u00ECnh|\n\n", L'1',
+         vni, true, "own text: m\u00ECnh and 1 after a click", L"minh2"},
+        {'H', 0, L"xin\u00A0m\u00ECn|\n", L"xin m\u00ECnh|\n", L'1', vni, true,
+         "own text: the space in front turned into an ordinary one",
+         L"minh2"},
         {'6', 0, L"xin co|\n", L"xin c\u00F4|\n", L'1', vni, true,
          "own text: a marked letter is the letter it was", L"co6"},
         {VK_RIGHT, 0, kSuggestion, kSuggestion, L'2', vni, true,

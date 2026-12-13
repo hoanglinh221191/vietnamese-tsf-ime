@@ -14276,6 +14276,44 @@ void test_append_only_reconversion() {
     assert_true(!LastKeyWroteWordBeforeCaret(
                     LastKeyInText::TypedWord, std::nullopt, 18, L'n', L'h'),
                 "Sent with the mouse: the suggestion ends in another letter");
+
+    // What stands in front of the word. A suggestion ending in the word the
+    // message just sent ended in - "mình", both - has other text before it.
+    const auto before = [](std::wstring_view text, bool starts_there = true) {
+        return vn_ime::FingerprintTextBeforeWord(
+            text, starts_there, [](wchar_t c) { return rules::IsWordChar(c); });
+    };
+    const std::uint64_t own = before(L"xin m\u00ECnh");
+    assert_true(before(L"xin m") == own && before(L"xin minh") == own &&
+                    before(L"xin ") == own,
+                "The word's own letters, however far it has got, are not counted");
+    assert_true(before(L"xin\u00A0m\u00ECnh") == own,
+                "A no-break space is a space");
+    assert_true(before(L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh") != own &&
+                    before(L"ch\u00E0o anh") != own,
+                "Another text in front of the word");
+    assert_true(before(L"cho m\u00ECnh") != before(L"gi\u00FAp cho m\u00ECnh"),
+                "The same word in front, and more before it");
+    assert_true(before(L"m\u00ECnh") != before(L"m\u00ECnh", false),
+                "A text that starts there is not one cut off there");
+    assert_true(before(L"0123456789 nh\u00E9. c\u1EA3m \u01A1n cho m\u00ECnh", false) ==
+                    before(L"\u0111\u00E3 xong nh\u00E9. c\u1EA3m \u01A1n cho m\u00ECnh", false),
+                "Sixteen characters in front of the word are compared, no more");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::TypedWord, std::nullopt, 18, L'h', L'h',
+                    own, own),
+                "The word typed here, the same text in front of it");
+    assert_true(!LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::TypedWord, std::nullopt, 18, L'h', L'h',
+                    own, before(L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh")),
+                "Sent with the mouse: the suggestion ends in the same word");
+    assert_true(LastKeyWroteWordBeforeCaret(
+                    LastKeyInText::TypedWord, std::nullopt, 18, L'h', L'h',
+                    own, std::nullopt) &&
+                    LastKeyWroteWordBeforeCaret(
+                        LastKeyInText::TypedWord, std::nullopt, 18, L'h', L'h',
+                        std::nullopt, own),
+                "The text in front could not be read: taken as before");
     assert_true(!LastKeyWroteWordBeforeCaret(
                     LastKeyInText::Other, std::nullopt, 18, 0, L'h') &&
                     !LastKeyWroteWordBeforeCaret(

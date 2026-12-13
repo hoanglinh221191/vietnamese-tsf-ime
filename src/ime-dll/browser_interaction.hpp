@@ -2,6 +2,7 @@
 
 #include <inputscope.h>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -381,26 +382,65 @@ enum class LastKeyInText : unsigned char {
 // Backspace may not have been in the text yet when the text was measured.
 inline constexpr size_t kCharsBeforeCaretSlack = 2;
 
+// What stands in front of a word, kept as a hash: the characters before the
+// caret, up to kTextBeforeWordReadChars, lose the word's own letters off their
+// end, and the last kTextBeforeWordHashedChars of the rest are hashed, with
+// whether the text starts there. A letter still on its way to the host is a
+// letter of the word and changes nothing. A no-break space counts as a space:
+// Chromium swaps one for the other at the end of a line.
+inline constexpr size_t kTextBeforeWordReadChars = 48;
+inline constexpr size_t kTextBeforeWordHashedChars = 16;
+
+template <typename IsWordChar>
+constexpr std::uint64_t FingerprintTextBeforeWord(
+    std::wstring_view before_caret, bool reached_start,
+    IsWordChar is_word_char) noexcept {
+    size_t end = before_caret.size();
+    while (end > 0 && is_word_char(before_caret[end - 1])) {
+        --end;
+    }
+    const size_t begin = end > kTextBeforeWordHashedChars
+                             ? end - kTextBeforeWordHashedChars
+                             : 0;
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&hash](std::uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    for (size_t i = begin; i < end; ++i) {
+        mix(before_caret[i] == L'\u00A0' ? L' ' : before_caret[i]);
+    }
+    mix(end - begin);
+    mix(begin == 0 && reached_start ? 1u : 0u);
+    return hash;
+}
+
 // Whether that key shows the word before the caret to be one the user wrote.
 //
-// A letter does, while the word still ends in the letter it left there: a
-// message sent with the mouse leaves no key behind it, and the suggestion that
-// follows ends as it likes. A deletion does, while the text before the caret
-// is no longer than it was: a box emptied with Backspace shows the suggestion
-// again, and that is text nobody typed. What could not be found out - no
-// length, no letter - is not held against the word.
+// A letter does, while the word still ends in the letter it left there and
+// the same text stands in front of it: a message sent with the mouse leaves
+// no key behind it, and the suggestion that follows may end as the message
+// did - "mình", both - with other text before it. A deletion does, while the
+// text before the caret is no longer than it was: a box emptied with
+// Backspace shows the suggestion again, and that is text nobody typed. What
+// could not be found out - no length, no letter, no text - is not held
+// against the word.
 inline constexpr bool LastKeyWroteWordBeforeCaret(
     LastKeyInText last_key,
     std::optional<size_t> chars_before_caret_then,
     size_t chars_before_caret_now,
-    wchar_t word_end_then, wchar_t word_end_now) noexcept {
+    wchar_t word_end_then, wchar_t word_end_now,
+    std::optional<std::uint64_t> text_before_word_then = std::nullopt,
+    std::optional<std::uint64_t> text_before_word_now = std::nullopt) noexcept {
     switch (last_key) {
         case LastKeyInText::EditedBack:
             return !chars_before_caret_then ||
                    chars_before_caret_now <=
                        *chars_before_caret_then + kCharsBeforeCaretSlack;
         case LastKeyInText::TypedWord:
-            return word_end_then == 0 || word_end_then == word_end_now;
+            return (word_end_then == 0 || word_end_then == word_end_now) &&
+                   (!text_before_word_then || !text_before_word_now ||
+                    *text_before_word_then == *text_before_word_now);
         default:
             return false;
     }

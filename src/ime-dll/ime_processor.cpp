@@ -1680,6 +1680,62 @@ HRESULT ResolveBrowserUrlTokenBeforeCaret(
     return finish(S_OK);
 }
 
+// What stands before the start of `at`, for vn_ime::TransitoryRewriteAllowed:
+// how many characters, up to kReconversionContextChars, and the fingerprint of
+// the text in front of the word there.
+HRESULT ReadTextBeforeCaret(TfEditCookie ec, ITfRange* at, size_t* chars,
+                            std::uint64_t* text_before_word) {
+    if (!at || !chars || !text_before_word) {
+        return E_INVALIDARG;
+    }
+    ComPtr<ITfRange> before;
+    HRESULT hr = at->Clone(before.GetAddressOf());
+    if (FAILED(hr) || !before) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    LONG moved = 0;
+    hr = before->Collapse(ec, TF_ANCHOR_START);
+    if (SUCCEEDED(hr)) {
+        hr = before->ShiftStart(
+            ec, -static_cast<LONG>(vn_ime::kTextBeforeWordReadChars), &moved,
+            nullptr);
+    }
+    if (FAILED(hr) || moved > 0) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    std::array<wchar_t, vn_ime::kTextBeforeWordReadChars> text{};
+    const ErasedOnExit erase_text(
+        [&] { SecureEraseBuffer(text.data(), text.size()); });
+    ULONG fetched = 0;
+    hr = before->GetText(ec, 0, text.data(), static_cast<ULONG>(text.size()),
+                         &fetched);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    const size_t shifted = static_cast<size_t>(-moved);
+    *chars = (std::min)(shifted, kReconversionContextChars);
+    *text_before_word = vn_ime::FingerprintTextBeforeWord(
+        std::wstring_view(text.data(), (std::min)(static_cast<size_t>(fetched),
+                                                  text.size())),
+        shifted < vn_ime::kTextBeforeWordReadChars,
+        // English letters and digits too: of "swift", f is not a Vietnamese
+        // letter, and the word would be cut at it while its t was on its way.
+        [](wchar_t c) {
+            return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                   (c >= L'0' && c <= L'9') || core::rules::IsWordChar(c);
+        });
+    return S_OK;
+}
+
+std::optional<std::uint64_t> TextBeforeWordAt(TfEditCookie ec, ITfRange* at) {
+    size_t chars = 0;
+    std::uint64_t text_before_word = 0;
+    if (FAILED(ReadTextBeforeCaret(ec, at, &chars, &text_before_word))) {
+        return std::nullopt;
+    }
+    return text_before_word;
+}
+
 HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, ResolvedReconversionTarget* target) {
     if (!source_range || !target) return E_INVALIDARG;
 
@@ -2084,7 +2140,7 @@ enum class EditAction {
     DetectEnterReplayScope,
     CaptureShorthandSelection,
     SelectionIsNonEmpty,
-    CountCharsBeforeCaret,
+    MeasureTextBeforeCaret,
     ReadExcelFormulaPrefix,
     RestoreRaw,
     RestoreRawBackspace,
@@ -2116,7 +2172,7 @@ constexpr bool IsReadOnlyEditAction(EditAction action) noexcept {
         case EditAction::DetectEnterReplayScope:
         case EditAction::CaptureShorthandSelection:
         case EditAction::SelectionIsNonEmpty:
-        case EditAction::CountCharsBeforeCaret:
+        case EditAction::MeasureTextBeforeCaret:
         case EditAction::ReadExcelFormulaPrefix:
         case EditAction::BrowserUrlReconvertTest:
             return true;
@@ -2180,6 +2236,7 @@ public:
     bool action_succeeded() const noexcept { return action_succeeded_; }
     bool action_executed() const noexcept { return action_executed_; }
     size_t chars_before_caret() const noexcept { return chars_before_caret_; }
+    std::uint64_t text_before_word() const noexcept { return text_before_word_; }
     BrowserTextInputMode browser_text_input_mode() const noexcept {
         return browser_text_input_mode_;
     }
@@ -2557,23 +2614,12 @@ public:
             return S_OK;
         }
 
-        if (action_ == EditAction::CountCharsBeforeCaret) {
-            ComPtr<ITfRange> before;
-            HRESULT hrCount = range->Clone(before.GetAddressOf());
-            if (FAILED(hrCount) || !before) {
-                return FAILED(hrCount) ? hrCount : E_FAIL;
+        if (action_ == EditAction::MeasureTextBeforeCaret) {
+            const HRESULT hrRead = ReadTextBeforeCaret(
+                ec, range.Get(), &chars_before_caret_, &text_before_word_);
+            if (FAILED(hrRead)) {
+                return hrRead;
             }
-            LONG moved = 0;
-            hrCount = before->Collapse(ec, TF_ANCHOR_START);
-            if (SUCCEEDED(hrCount)) {
-                hrCount = before->ShiftStart(
-                    ec, -static_cast<LONG>(kReconversionContextChars), &moved,
-                    nullptr);
-            }
-            if (FAILED(hrCount) || moved > 0) {
-                return FAILED(hrCount) ? hrCount : E_FAIL;
-            }
-            chars_before_caret_ = static_cast<size_t>(-moved);
             action_succeeded_ = true;
             return S_OK;
         }
@@ -3476,6 +3522,7 @@ public:
                     target.span.selection_end == target.span.end &&
                     !ime_->TransitoryRewriteAllowed(
                         pic_, target.chars_before_caret, target.word.back(),
+                        TextBeforeWordAt(ec, range.Get()),
                         target.only_line_breaks_after,
                         vn_ime::ReconversionOnlyAppendsKey(
                             target.word, candidate->replacement, ch_, true))) {
@@ -3842,6 +3889,7 @@ private:
     bool action_succeeded_ = false;
     bool action_executed_ = false;
     size_t chars_before_caret_ = 0;
+    std::uint64_t text_before_word_ = 0;
     BrowserTextInputMode browser_text_input_mode_ =
         BrowserTextInputMode::NativeComposition;
     bool browser_scope_hides_field_type_ = false;
@@ -6473,13 +6521,22 @@ void VietnameseIME::NoteLastKeyInDocument(
 
     if (key.word_end != 0 || (eaten && composes)) {
         key.kind = LastKeyInText::TypedWord;
+        // Read only where TransitoryRewriteAllowed will ask for it, and not in
+        // the apps typed with injected keys, which never come to it.
+        if (IsTransitoryContext(pic) && !IsFakeBackspaceApp()) {
+            if (const auto before = MeasureTextBeforeCaret(pic)) {
+                key.text_before_word = before->text_before_word;
+            }
+        }
     } else if (wParam == VK_BACK && IsKeyDown(VK_CONTROL)) {
         // A whole word at a time: how much went is not known, and what is left
         // before the caret is a space.
         key.kind = LastKeyInText::Other;
     } else if (deletes) {
         key.kind = LastKeyInText::EditedBack;
-        key.chars_before_caret = CountCharsBeforeCaret(pic);
+        if (const auto before = MeasureTextBeforeCaret(pic)) {
+            key.chars_before_caret = before->chars;
+        }
     } else if (IsCaretNavigationKey(wParam) ||
                (wParam == VK_TAB && !HasTextShortcutModifier()) ||
                (wParam == 'V' && IsKeyDown(VK_CONTROL))) {
@@ -6497,13 +6554,14 @@ bool VietnameseIME::FocusIsChromium() {
         GetClassNameOrEmpty(GetBestFocusWindow()));
 }
 
-std::optional<size_t> VietnameseIME::CountCharsBeforeCaret(ITfContext* pic) {
+std::optional<VietnameseIME::TextBeforeCaret>
+VietnameseIME::MeasureTextBeforeCaret(ITfContext* pic) {
     if (!pic || IsSecureInputContext() || !FocusIsChromium()) {
         return std::nullopt;
     }
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(
-        this, pic, EditAction::CountCharsBeforeCaret));
+        this, pic, EditAction::MeasureTextBeforeCaret));
     if (!session) {
         return std::nullopt;
     }
@@ -6513,11 +6571,13 @@ std::optional<size_t> VietnameseIME::CountCharsBeforeCaret(ITfContext* pic) {
     if (FAILED(hrReq) || FAILED(hr) || !session->action_succeeded()) {
         return std::nullopt;
     }
-    return session->chars_before_caret();
+    return TextBeforeCaret{session->chars_before_caret(),
+                           session->text_before_word()};
 }
 
 bool VietnameseIME::TransitoryRewriteAllowed(
     ITfContext* pic, size_t chars_before_caret, wchar_t word_end,
+    std::optional<std::uint64_t> text_before_word,
     bool only_line_breaks_after, bool only_appends_key) const {
     const LastKeyInDocument key =
         last_key_in_document_ && last_key_in_document_->context == pic
@@ -6526,7 +6586,8 @@ bool VietnameseIME::TransitoryRewriteAllowed(
     return vn_ime::TransitoryRewriteAllowed(
         vn_ime::LastKeyWroteWordBeforeCaret(
             key.kind, key.chars_before_caret, chars_before_caret,
-            key.word_end, BaseLetterOf(word_end)),
+            key.word_end, BaseLetterOf(word_end), key.text_before_word,
+            text_before_word),
         only_appends_key,
         only_line_breaks_after && FocusIsChromium(), key.kind);
 }

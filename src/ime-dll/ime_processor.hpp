@@ -1101,15 +1101,22 @@ private:
         std::optional<size_t> chars_before_caret;
         // TypedWord: the letter its word then ended in, without its marks.
         wchar_t word_end = 0;
+        // TypedWord, in Chromium: vn_ime::FingerprintTextBeforeWord.
+        std::optional<std::uint64_t> text_before_word;
     };
     std::optional<LastKeyInDocument> last_key_in_document_;
     void NoteLastKeyInDocument(
         ITfContext* pic, WPARAM wParam, wchar_t translated, bool eaten);
-    // Asked of Chromium only, and up to kReconversionContextChars.
-    std::optional<size_t> CountCharsBeforeCaret(ITfContext* pic);
+    struct TextBeforeCaret {
+        size_t chars = 0;  // up to kReconversionContextChars
+        std::uint64_t text_before_word = 0;
+    };
+    // Asked of Chromium only.
+    std::optional<TextBeforeCaret> MeasureTextBeforeCaret(ITfContext* pic);
     // Whether a key may rewrite the word that ends at the caret.
     [[nodiscard]] bool TransitoryRewriteAllowed(
         ITfContext* pic, size_t chars_before_caret, wchar_t word_end,
+        std::optional<std::uint64_t> text_before_word,
         bool only_line_breaks_after, bool only_appends_key) const;
     // Called as a key sink lets go of a real key: `eaten` or left to the host.
     void NoteKeyOutcome(
