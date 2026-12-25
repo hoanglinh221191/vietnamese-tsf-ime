@@ -2119,6 +2119,46 @@ void TestLongEditGoesOutInParts() {
     }
 }
 
+// The capital goes to the word being committed, never to the text after it.
+void TestAutoCapitalLeavesTextAfterCaret() {
+    const auto open = [](ComposedBox& box) {
+        box.context.transitory = false;
+        fixture::page.reset();
+        fixture::config.enable_auto_capitalize = true;
+        box.ime->enable_auto_capitalize_ = true;
+        Expect(box.Press(L'A') && box.context.composed.has_value(),
+               "auto-capital: a letter before other text is composed");
+    };
+    {
+        ComposedBox box(L"Xong. |hello", L"LifecycleTestControl");
+        open(box);
+        Expect(box.Press(VK_BACK) && !box.context.composed &&
+                   box.context.text == L"Xong. hello",
+               "auto-capital: a letter taken back leaves the next word as it was");
+    }
+    {
+        // A console's Esc gives the word up with this delimiter.
+        ComposedBox box(L"Xong. |hello", L"LifecycleTestControl");
+        open(box);
+        vn_ime::ComPtr<vn_ime::EditSession> session;
+        session.Attach(new vn_ime::EditSession(
+            box.ime.operator->(), &box.context, vn_ime::EditAction::Commit,
+            L'\xffff'));
+        HRESULT hr = E_FAIL;
+        box.context.RequestEditSession(
+            1, session.Get(), TF_ES_SYNC | TF_ES_READWRITE, &hr);
+        Expect(!box.context.composed && box.context.text == L"Xong. hello",
+               "auto-capital: a word given up leaves the next word as it was");
+    }
+    {
+        ComposedBox box(L"Xong. |hello", L"LifecycleTestControl");
+        open(box);
+        box.ime->CommitCompositionSync(&box.context);
+        Expect(!box.context.composed && box.context.text == L"Xong. Ahello",
+               "auto-capital: a word committed at a sentence start has its capital");
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -2153,6 +2193,7 @@ int main() {
     TestRewriteSurvivesLostMarker();
     TestWordThePageEmptiedAway();
     TestLongEditGoesOutInParts();
+    TestAutoCapitalLeavesTextAfterCaret();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

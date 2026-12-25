@@ -3495,8 +3495,10 @@ public:
                         }
                     }
                 }
+                // What a commit does to the word is done above; one given up
+                // has no word left to do it to.
                 const HRESULT end_hr = ime_->EndComposition(
-                    ec, ch_ == L'\xffff');
+                    ec, /*apply_commit_transforms=*/false);
                 logger::LogFormat(logger::Level::Info, L"EndComposition returned hr = 0x%08X", end_hr);
             }
             wchar_t inserted_delimiter = ch_;
@@ -13915,7 +13917,11 @@ VietnameseIME::ApplyCompositionCommitTransforms(
 
     if (!secure_input && enable_auto_capitalize_) {
         ComPtr<ITfRange> comp_range;
-        if (SUCCEEDED(active_composition_->GetRange(comp_range.GetAddressOf())) && comp_range) {
+        // An empty one - its only letter taken back with Backspace - has no
+        // first character, and the one read below would be the text after it.
+        BOOL no_text = TRUE;
+        if (SUCCEEDED(active_composition_->GetRange(comp_range.GetAddressOf())) && comp_range &&
+            SUCCEEDED(comp_range->IsEmpty(ec, &no_text)) && !no_text) {
             ComPtr<ITfRange> context_range;
             if (SUCCEEDED(comp_range->Clone(context_range.GetAddressOf())) && context_range) {
                 context_range->Collapse(ec, TF_ANCHOR_START);
