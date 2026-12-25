@@ -388,17 +388,28 @@ inline constexpr size_t kCharsBeforeCaretSlack = 2;
 // whether the text starts there. A letter still on its way to the host is a
 // letter of the word and changes nothing. A no-break space counts as a space:
 // Chromium swaps one for the other at the end of a line.
+//
+// Twelve are hashed because Chromium itself gives twenty characters of the
+// page (AskPageComposition), and a word standing at the end of those may take
+// seven of them: nghi\u00EAng.
 inline constexpr size_t kTextBeforeWordReadChars = 48;
-inline constexpr size_t kTextBeforeWordHashedChars = 16;
+inline constexpr size_t kTextBeforeWordHashedChars = 12;
+
+template <typename IsWordChar>
+constexpr size_t LengthBeforeWord(std::wstring_view before_caret,
+                                  IsWordChar is_word_char) noexcept {
+    size_t end = before_caret.size();
+    while (end > 0 && is_word_char(before_caret[end - 1])) {
+        --end;
+    }
+    return end;
+}
 
 template <typename IsWordChar>
 constexpr std::uint64_t FingerprintTextBeforeWord(
     std::wstring_view before_caret, bool reached_start,
     IsWordChar is_word_char) noexcept {
-    size_t end = before_caret.size();
-    while (end > 0 && is_word_char(before_caret[end - 1])) {
-        --end;
-    }
+    const size_t end = LengthBeforeWord(before_caret, is_word_char);
     const size_t begin = end > kTextBeforeWordHashedChars
                              ? end - kTextBeforeWordHashedChars
                              : 0;
@@ -459,28 +470,38 @@ enum class PageComposition : unsigned char {
 };
 
 // `before` ends where the composition starts, or at the caret when there is
-// none; both are empty in an empty box. `text_before_word` is what
-// `fingerprint` made of the text in front of the word when its last letter was
-// typed. Without it the word cannot be told from another that reads the same:
-// an earlier one, on a page that has fallen behind, or the end of a suggested
-// reply.
+// none; both are empty in an empty box. It is the end of a longer text unless
+// `reached_start`. `text_before_word` is what `fingerprint` made of the text in
+// front of the word when its last letter was typed. Without it the word cannot
+// be told from another that reads the same: an earlier one, on a page that has
+// fallen behind, or the end of a suggested reply. `fingerprint` answers nothing
+// when `before` holds too little of that text to compare.
 template <typename Fingerprint>
 constexpr PageComposition ClassifyPageComposition(
-    std::wstring_view before, std::wstring_view composed,
+    std::wstring_view before, bool reached_start, std::wstring_view composed,
     std::wstring_view word, std::optional<std::uint64_t> text_before_word,
     Fingerprint fingerprint) noexcept {
     if (word.empty() || !text_before_word) {
         return PageComposition::Unknown;
     }
-    if (!composed.empty()) {
-        return composed == word && fingerprint(before) == *text_before_word
-                   ? PageComposition::ShowsWord
-                   : PageComposition::Unknown;
+    if (composed.empty() && !before.ends_with(word)) {
+        // Only the end of a very long word may have been given.
+        return !reached_start && word.ends_with(before)
+                   ? PageComposition::Unknown
+                   : PageComposition::Gone;
     }
-    // Finished by the page and left standing is not gone.
-    return before.ends_with(word) && fingerprint(before) == *text_before_word
-               ? PageComposition::Unknown
-               : PageComposition::Gone;
+    const std::optional<std::uint64_t> in_front = fingerprint(before);
+    if (!in_front) {
+        return PageComposition::Unknown;
+    }
+    const bool same_text_in_front = *in_front == *text_before_word;
+    if (composed.empty()) {
+        // Finished by the page and left standing is not gone.
+        return same_text_in_front ? PageComposition::Unknown
+                                  : PageComposition::Gone;
+    }
+    return composed == word && same_text_in_front ? PageComposition::ShowsWord
+                                                  : PageComposition::Unknown;
 }
 
 // The renderer reports late: on a busy page the first letters of a word, and

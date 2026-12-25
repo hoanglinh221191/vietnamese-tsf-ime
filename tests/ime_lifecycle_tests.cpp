@@ -1994,6 +1994,52 @@ void TestWordThePageEmptiedAway() {
                "emptied box: a commit writes nothing back");
     }
     {
+        // Neokey turned off, or a field it types nothing in: the keys are the
+        // page's, and nothing ends the composition. In Telex w was ư.
+        enum { English, Password, PlainKeys };
+        for (const int off : {English, Password, PlainKeys}) {
+            ComposedBox box(L"xin |");
+            fixture::config.input_method = vn_ime::core::InputMethod::Telex;
+            box.ime->engine_.SetInputMethod(vn_ime::core::InputMethod::Telex);
+            box.Type(L"ON");
+            box.PageShows(L"|\n");
+            box.Press(VK_BACK);
+            // In the settings too: they are read again every two seconds.
+            box.ime->typing_mode_ = fixture::config.typing_mode =
+                off == English ? 1 : 0;
+            box.ime->is_password_field_ = off == Password;
+            box.ime->is_plain_keys_field_ = off == PlainKeys;
+            for (const WPARAM key : {WPARAM{'W'}, WPARAM{VK_SPACE}, WPARAM{'1'}}) {
+                BOOL tested = TRUE;
+                box.ime->OnTestKeyDown(&box.context, key, 1, &tested);
+                Expect(!tested && !box.Press(key) && box.Shown().empty() &&
+                           box.context.composed.has_value(),
+                       "emptied box: a key Neokey does not type is the page's");
+                // The page typed it; the store still has the old word.
+                box.context.text = L"xin on";
+                box.context.caret = box.context.text.size();
+            }
+            box.ime->typing_mode_ = fixture::config.typing_mode = 0;
+            box.ime->is_password_field_ = box.ime->is_plain_keys_field_ = false;
+            Expect(box.Press(L'W') && box.Shown() == L"\u01B0" &&
+                       box.context.text == L"xin \u01B0",
+                   "emptied box: and Neokey's again once it types");
+        }
+    }
+    for (const int modifier : {VK_CONTROL, VK_SHIFT}) {
+        // Pressed on its own, or for a shortcut.
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"|\n");
+        fixture::held_key = modifier;
+        Expect(!box.Press(static_cast<WPARAM>(modifier)) &&
+                   box.context.composed.has_value(),
+               "emptied box: a modifier ends nothing");
+        fixture::held_key = 0;
+        Expect(box.Press(L'1') && box.context.text == L"xin 1",
+               "emptied box: 1 after a modifier is a 1");
+    }
+    {
         // The box refuses the edit: the key is typed by the page.
         ComposedBox box(L"xin |");
         box.Type(L"ON");
@@ -2041,6 +2087,35 @@ void TestWordThePageEmptiedAway() {
         box.Type(L"ON");
         box.PageShows(L"xin on|\n");
         goes_on(box, "a word the page finished and left standing is not gone");
+    }
+    // However long the word, and whatever stands in front of it: Chromium
+    // gives twenty characters, and a word standing there takes some of them.
+    for (const wchar_t* in_front :
+         {L"", L"cho toi hoi ", L"cho toi hoi v ", L"Toi muon hoi ve ",
+          L"cho toi muon hoi ve ", L"hom nay toi muon hoi ve ", L"a, b. c, d. e, f. g, "}) {
+        for (const wchar_t* typed :
+             {L"ON", L"NGUY", L"KHONG", L"NGHIEN", L"NGHIENG", L"NGHIENGN",
+              L"KHONGPHAINGHIENG", L"KHONGPHAINGHIENGNGANGNGUA"}) {
+            ComposedBox box(std::wstring(in_front) + L"|");
+            box.Type(typed);
+            const std::wstring word = box.Shown();
+            const auto ask = [&] {
+                return vn_ime::AskPageComposition(
+                    fixture::GetForegroundWindow(), word,
+                    box.ime->last_key_in_document_->text_before_word);
+            };
+            Expect(ask() == vn_ime::PageComposition::ShowsWord,
+                   "page answer: the word being composed is seen");
+            box.PageShows(std::wstring(in_front) + word + L"|\n");
+            Expect(ask() == vn_ime::PageComposition::Unknown,
+                   "page answer: the word left standing is not gone");
+            box.PageShows(L"|\n");
+            Expect(ask() == vn_ime::PageComposition::Gone,
+                   "page answer: the word is gone from an empty box");
+            box.PageShows(L"xin chao cac ban, toi la |\n");
+            Expect(ask() == vn_ime::PageComposition::Gone,
+                   "page answer: the word is gone from a box with other text");
+        }
     }
     {
         ComposedBox box(L"xin |");

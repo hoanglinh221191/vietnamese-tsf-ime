@@ -1680,16 +1680,17 @@ HRESULT ResolveBrowserUrlTokenBeforeCaret(
     return finish(S_OK);
 }
 
+// English letters and digits too: of "swift", f is not a Vietnamese letter, and
+// the word would be cut at it while its t was on its way.
+constexpr auto kIsCharOfTypedWord = [](wchar_t c) noexcept {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+           (c >= L'0' && c <= L'9') || core::rules::IsWordChar(c);
+};
+
 std::uint64_t FingerprintBeforeWord(std::wstring_view before_caret,
                                     bool reached_start) noexcept {
-    return vn_ime::FingerprintTextBeforeWord(
-        before_caret, reached_start,
-        // English letters and digits too: of "swift", f is not a Vietnamese
-        // letter, and the word would be cut at it while its t was on its way.
-        [](wchar_t c) {
-            return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-                   (c >= L'0' && c <= L'9') || core::rules::IsWordChar(c);
-        });
+    return vn_ime::FingerprintTextBeforeWord(before_caret, reached_start,
+                                             kIsCharOfTypedWord);
 }
 
 // What stands before the start of `at`, for vn_ime::TransitoryRewriteAllowed:
@@ -1769,8 +1770,8 @@ vn_ime::PageComposition AskPageComposition(
     if (size == 0) {
         // An empty box has no text to feed.
         return vn_ime::ClassifyPageComposition(
-            {}, {}, word, text_before_word,
-            [](std::wstring_view) { return std::uint64_t{0}; });
+            {}, true, {}, word, text_before_word,
+            [](std::wstring_view) { return std::optional<std::uint64_t>(); });
     }
     if (size <= sizeof(RECONVERTSTRING) || size > kLargestAnswer) {
         return PageComposition::Unknown;
@@ -1789,6 +1790,7 @@ vn_ime::PageComposition AskPageComposition(
     const size_t start = feed->dwCompStrOffset / sizeof(wchar_t);
     const size_t composed = feed->dwCompStrLen;
     if (text_at < sizeof(RECONVERTSTRING) || text_at % sizeof(wchar_t) != 0 ||
+        feed->dwCompStrOffset % sizeof(wchar_t) != 0 ||
         text_at > buffer.size() ||
         text_chars > (buffer.size() - text_at) / sizeof(wchar_t) ||
         start > text_chars || composed > text_chars - start) {
@@ -1797,16 +1799,24 @@ vn_ime::PageComposition AskPageComposition(
     const std::wstring_view text(
         reinterpret_cast<const wchar_t*>(buffer.data() + text_at), text_chars);
     const bool reached_start = start < kExtraChars;
+    // Nothing when a word standing in those characters leaves too few in front
+    // of it: where the text starts is then not known either.
+    const auto fingerprint = [reached_start](std::wstring_view before)
+        -> std::optional<std::uint64_t> {
+        if (!reached_start &&
+            vn_ime::LengthBeforeWord(before, kIsCharOfTypedWord) <=
+                vn_ime::kTextBeforeWordHashedChars) {
+            return std::nullopt;
+        }
+        return FingerprintBeforeWord(before, reached_start);
+    };
     if (learn && composed != 0 && text.substr(start, composed) == word) {
-        text_before_word =
-            FingerprintBeforeWord(text.substr(0, start), reached_start);
+        text_before_word = fingerprint(text.substr(0, start));
         *learn = text_before_word;
     }
     return vn_ime::ClassifyPageComposition(
-        text.substr(0, start), text.substr(start, composed), word,
-        text_before_word, [reached_start](std::wstring_view before) {
-            return FingerprintBeforeWord(before, reached_start);
-        });
+        text.substr(0, start), reached_start, text.substr(start, composed),
+        word, text_before_word, fingerprint);
 }
 
 HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, ResolvedReconversionTarget* target) {
@@ -6683,12 +6693,17 @@ void VietnameseIME::NoticeWordThePageLost(ITfContext* pic) {
 bool VietnameseIME::HandleKeyOverLostWord(
     ITfContext* pic, WPARAM wParam, LPARAM lParam, bool test_only,
     BOOL* pfEaten) {
-    if (!composition_text_lost_ || !active_composition_ || !pic ||
-        IsModifierKey(wParam)) {
+    if (!composition_text_lost_ || !active_composition_ || !pic) {
         return false;
     }
+    // Where Neokey types nothing - English mode, a password - the key is the
+    // page's, and the composition still waits for one that is not. So does a
+    // modifier: Ctrl on its own would have ended it.
+    const bool types_here = typing_mode_ == 0 && !IsSecureInputContext() &&
+        !is_plain_keys_field_ && !IsCurrentAppBlocked(pic) &&
+        !IsBuiltInNativeBypassProcess(GetFocusedProcessName());
     wchar_t ch = 0;
-    if (!HasTextShortcutModifier()) {
+    if (types_here && !IsModifierKey(wParam) && !HasTextShortcutModifier()) {
         ch = wParam == VK_SPACE ? L' ' : TranslateKey(wParam, lParam);
     }
     if (ch < L' ' || ch == L'\x7f') {

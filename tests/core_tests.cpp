@@ -14296,9 +14296,11 @@ void test_append_only_reconversion() {
                 "The same word in front, and more before it");
     assert_true(before(L"m\u00ECnh") != before(L"m\u00ECnh", false),
                 "A text that starts there is not one cut off there");
-    assert_true(before(L"0123456789 nh\u00E9. c\u1EA3m \u01A1n cho m\u00ECnh", false) ==
-                    before(L"\u0111\u00E3 xong nh\u00E9. c\u1EA3m \u01A1n cho m\u00ECnh", false),
-                "Sixteen characters in front of the word are compared, no more");
+    assert_true(before(L"0123456789, c\u1EA3m \u01A1n cho m\u00ECnh", false) ==
+                    before(L"\u0111\u00E3 xong nh\u00E9. c\u1EA3m \u01A1n cho m\u00ECnh", false) &&
+                    before(L" c\u1EA3m \u01A1n cho m\u00ECnh", false) !=
+                        before(L".c\u1EA3m \u01A1n cho m\u00ECnh", false),
+                "Twelve characters in front of the word are compared, no more");
     assert_true(LastKeyWroteWordBeforeCaret(
                     LastKeyInText::TypedWord, std::nullopt, 18, L'h', L'h',
                     own, own),
