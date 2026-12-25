@@ -446,6 +446,62 @@ inline constexpr bool LastKeyWroteWordBeforeCaret(
     }
 }
 
+// What the page itself has of the word being composed. Chromium's text store
+// goes on giving back the word it was handed, with the caret after it, when a
+// script has emptied the box: a message sent with no key and no click. The
+// next key then went on with the old word, and after "cam on" a 1 was "\u00F3n"
+// in the empty box. IMR_DOCUMENTFEED is answered from what the renderer last
+// reported instead.
+enum class PageComposition : unsigned char {
+    Unknown,    // no answer, or one that settles nothing
+    ShowsWord,  // composed there, as this service has it
+    Gone,       // nothing is composed there, and the word is not there either
+};
+
+// `before` ends where the composition starts, or at the caret when there is
+// none; both are empty in an empty box. `text_before_word` is what
+// `fingerprint` made of the text in front of the word when its last letter was
+// typed. Without it the word cannot be told from another that reads the same:
+// an earlier one, on a page that has fallen behind, or the end of a suggested
+// reply.
+template <typename Fingerprint>
+constexpr PageComposition ClassifyPageComposition(
+    std::wstring_view before, std::wstring_view composed,
+    std::wstring_view word, std::optional<std::uint64_t> text_before_word,
+    Fingerprint fingerprint) noexcept {
+    if (word.empty() || !text_before_word) {
+        return PageComposition::Unknown;
+    }
+    if (!composed.empty()) {
+        return composed == word && fingerprint(before) == *text_before_word
+                   ? PageComposition::ShowsWord
+                   : PageComposition::Unknown;
+    }
+    // Finished by the page and left standing is not gone.
+    return before.ends_with(word) && fingerprint(before) == *text_before_word
+               ? PageComposition::Unknown
+               : PageComposition::Gone;
+}
+
+// The renderer reports late: on a busy page the first letters of a word, and
+// the whole of a short one, are typed before it has said anything of them. So
+// only a word it was seen composing can be gone from it.
+class PageCompositionWatch {
+public:
+    constexpr void Reset() noexcept { seen_ = false; }
+
+    // Whether the page has let go of the word; `now` is its latest answer.
+    [[nodiscard]] constexpr bool Lost(PageComposition now) noexcept {
+        if (now == PageComposition::ShowsWord) {
+            seen_ = true;
+        }
+        return seen_ && now == PageComposition::Gone;
+    }
+
+private:
+    bool seen_ = false;
+};
+
 // Whether a key that would rewrite the word before the caret does so, in a
 // transitory store with the caret at the end of that word.
 //

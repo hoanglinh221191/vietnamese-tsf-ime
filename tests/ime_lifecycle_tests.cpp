@@ -71,6 +71,16 @@ inline std::vector<INPUT>* delivered_input = nullptr;
 inline DWORD edit_selection_start = 0;
 inline DWORD edit_selection_end = 0;
 inline DWORD_PTR edit_password_char = 0;
+// What the renderer last told the browser of the box: Chromium's answer to
+// IMR_DOCUMENTFEED. Without it the message is not handled.
+struct Page {
+    std::wstring text;
+    size_t start = 0;     // of the composition, or the caret
+    size_t composed = 0;
+};
+inline std::optional<Page> page;
+inline unsigned page_requests = 0;
+inline DWORD page_offset_error = 0;
 // A real control with the keyboard focus, for a test that creates one.
 inline HWND focus_window = nullptr;
 
@@ -94,6 +104,8 @@ void Reset() {
     delivered_input = nullptr;
     edit_selection_start = edit_selection_end = 0;
     edit_password_char = 0;
+    page.reset();
+    page_requests = page_offset_error = 0;
     focus_window = nullptr;
 }
 
@@ -154,6 +166,30 @@ HRESULT WINAPI CoCreateInstance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID* outp
 BOOL WINAPI IsWindowVisible(HWND) { return window_visible ? TRUE : FALSE; }
 LRESULT WINAPI SendMessageTimeoutW(HWND, UINT message, WPARAM wparam, LPARAM lparam,
                                    UINT, UINT, PDWORD_PTR result) {
+    if (message == WM_IME_REQUEST && wparam == IMR_DOCUMENTFEED) {
+        ++page_requests;
+        if (!page) return 0;
+        *result = 0;
+        if (page->text.empty()) return 1;
+        const size_t from = page->start > 20 ? page->start - 20 : 0;
+        const size_t to = (std::min)(page->text.size(),
+                                     page->start + page->composed + 20);
+        const size_t size =
+            sizeof(RECONVERTSTRING) + (to - from) * sizeof(wchar_t);
+        *result = size;
+        auto* const feed = reinterpret_cast<RECONVERTSTRING*>(lparam);
+        if (!feed) return 1;
+        if (feed->dwSize < size) { *result = 0; return 1; }
+        *feed = {static_cast<DWORD>(size)};
+        feed->dwStrLen = static_cast<DWORD>(to - from);
+        feed->dwStrOffset = sizeof(RECONVERTSTRING) + page_offset_error;
+        feed->dwCompStrLen = static_cast<DWORD>(page->composed);
+        feed->dwCompStrOffset =
+            static_cast<DWORD>((page->start - from) * sizeof(wchar_t));
+        std::copy_n(page->text.data() + from, to - from,
+                    reinterpret_cast<wchar_t*>(feed + 1));
+        return 1;
+    }
     if (!edit_answers) return 0;
     if (message == EM_GETPASSWORDCHAR) {
         if (result) *result = edit_password_char;
@@ -456,6 +492,9 @@ struct TextContext final : Context {
     std::wstring text;
     size_t caret = 0;
     bool transitory = true;
+    // The composition open in it, and what each one before it left behind.
+    std::optional<std::pair<size_t, size_t>> composed;
+    std::vector<std::wstring> left_behind;
 
     struct TextRange final : Range {
         TextContext& document;
@@ -479,6 +518,14 @@ struct TextContext final : Context {
             std::copy_n(document.text.data() + start, *count, output);
             return S_OK;
         }
+        HRESULT STDMETHODCALLTYPE SetText(TfEditCookie, DWORD, const WCHAR* value, LONG count) override {
+            document.text.replace(start, end - start, value, static_cast<size_t>(count));
+            const bool is_composition = document.composed && document.composed->first == start;
+            end = start + static_cast<size_t>(count);
+            if (is_composition) document.composed->second = end;
+            document.caret = end;
+            return S_OK;
+        }
         HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie, LONG by, LONG* moved, const TF_HALTCOND*) override {
             *moved = Move(start, by, document.text.size());
             end = (std::max)(start, end);
@@ -499,6 +546,46 @@ struct TextContext final : Context {
         }
     };
 
+    struct TextComposition final : ITfComposition {
+        MOCK_REFS
+        TextContext* document = nullptr;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** output) override { *output = nullptr; return E_NOINTERFACE; }
+        HRESULT STDMETHODCALLTYPE GetRange(ITfRange** output) override {
+            if (!document->composed) { *output = nullptr; return E_UNEXPECTED; }
+            *output = new TextRange(*document, document->composed->first, document->composed->second);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE ShiftStart(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE ShiftEnd(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE EndComposition(TfEditCookie) override {
+            const auto [from, to] = *document->composed;
+            document->left_behind.push_back(document->text.substr(from, to - from));
+            document->composed.reset();
+            return S_OK;
+        }
+    } composition;
+    struct Compositions final : ITfContextComposition {
+        MOCK_REFS
+        TextContext* document = nullptr;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** output) override { *output = nullptr; return E_NOINTERFACE; }
+        HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie, ITfRange* range, ITfCompositionSink*, ITfComposition** output) override {
+            const auto* const at = static_cast<TextRange*>(range);
+            document->composed.emplace(at->start, at->end);
+            *output = &document->composition; document->composition.AddRef();
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE EnumCompositions(IEnumITfCompositionView**) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE FindComposition(TfEditCookie, ITfRange*, IEnumITfCompositionView**) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE TakeOwnership(TfEditCookie, ITfCompositionView*, ITfCompositionSink*, ITfComposition**) override { return E_NOTIMPL; }
+    } compositions;
+    TextContext() { composition.document = compositions.document = this; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        if (id != IID_ITfContextComposition) return Context::QueryInterface(id, output);
+        *output = static_cast<ITfContextComposition*>(&compositions); compositions.AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetSelection(TfEditCookie, ULONG, const TF_SELECTION* selection) override {
+        caret = static_cast<TextRange*>(selection->range)->end; return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG count, TF_SELECTION* selection, ULONG* fetched) override {
         *fetched = count ? 1 : 0;
         if (count) {
@@ -1742,6 +1829,257 @@ void TestRewriteSurvivesLostMarker() {
     }
 }
 
+// A box in a Chromium page, typed into through OnKeyDown. The document is
+// Chromium's text store, which keeps the word it was handed whatever becomes
+// of the page; fixture::page is what the renderer last reported.
+struct ComposedBox {
+    TextContext context;
+    ImeOwner ime;
+    explicit ComposedBox(std::wstring_view shown,
+                         const wchar_t* window = L"Chrome_WidgetWin_1") {
+        fixture::Reset();
+        fixture::process_name = L"chatgpt.exe";
+        fixture::window_class = window;
+        fixture::config.input_method = vn_ime::core::InputMethod::VNI;
+        ime->host_process_name_ = L"chatgpt.exe";
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+        ime->OnPushContext(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
+                   !ime->IsSecureInputContext(),
+               "emptied box: the fixture is an ordinary field");
+        context.Show(shown);
+        PageCatchesUp();
+    }
+    void PageCatchesUp() {
+        fixture::page = context.composed
+            ? fixture::Page{context.text, context.composed->first,
+                            context.composed->second - context.composed->first}
+            : fixture::Page{context.text, context.caret, 0};
+    }
+    void PageShows(std::wstring_view value) {
+        const size_t at = value.find(L'|');
+        std::wstring text(value);
+        text.erase(at, 1);
+        fixture::page = fixture::Page{std::move(text), at, 0};
+    }
+    // True when the service took the key; the host types it otherwise.
+    bool Press(WPARAM key) {
+        BOOL eaten = FALSE;
+        fixture::tick += 100;
+        ime->OnKeyDown(&context, key, 1, &eaten);
+        if (!eaten && (key == VK_SPACE || (key >= L'0' && key <= L'9'))) {
+            context.text.insert(context.caret, 1, static_cast<wchar_t>(key));
+            ++context.caret;
+        }
+        return eaten != FALSE;
+    }
+    void Type(const wchar_t* keys, bool page_follows = true) {
+        for (; *keys; ++keys) {
+            Press(static_cast<WPARAM>(*keys));
+            if (page_follows) PageCatchesUp();
+        }
+    }
+    std::wstring Shown() const { return ime->engine_.GetDisplayString(); }
+};
+
+// A page may send the message and empty the box by itself, no click and no key
+// ending the word. Chromium's text store does not say so: "cam on" and then 1
+// was "\u00F3n" in the empty box, and Enter sent "on" again. The old word is
+// typed over and not cleared first: before a suggested reply that left the
+// page with no selection, and keys typed nothing.
+void TestWordThePageEmptiedAway() {
+    constexpr wchar_t kSuggestion[] = L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh|\n";
+    struct Emptied {
+        const wchar_t* typed;
+        const wchar_t* page;
+        WPARAM key;
+        const wchar_t* written;  // in place of the old word; null: the host's
+        const wchar_t* word;     // being composed after the key
+        const char* message;
+    };
+    const Emptied emptied[] = {
+        {L"ON", L"|\n", L'1', L"1", L"", "emptied box: 1 is a 1"},
+        {L"ON", L"|", L'1', L"1", L"", "emptied box: 1 is a 1 in a textarea"},
+        {L"MINH2", kSuggestion, L'1', L"1", L"",
+         "emptied box: 1 is a 1 before a suggestion ending in the same word"},
+        {L"ON", kSuggestion, L'1', L"1", L"",
+         "emptied box: 1 is a 1 before another suggestion"},
+        {L"ON", L"|\n", VK_SPACE, L" ", L"", "emptied box: Space is a space"},
+        {L"ON", L"|\n", L'C', L"c", L"c", "emptied box: a letter starts a word"},
+        {L"ON", L"|\n", VK_BACK, nullptr, L"",
+         "emptied box: Backspace is the page's"},
+        {L"ON", L"|\n", VK_RETURN, nullptr, L"",
+         "emptied box: Enter is the page's"},
+    };
+    for (const Emptied& c : emptied) {
+        ComposedBox box(L"xin |");
+        box.Type(c.typed);
+        Expect(box.context.composed.has_value() && !box.Shown().empty(),
+               "emptied box: the word is being composed");
+        const std::wstring old_text = box.context.text;
+        const size_t before = box.context.left_behind.size();
+        box.PageShows(c.page);
+        BOOL tested = FALSE;
+        box.ime->OnTestKeyDown(&box.context, c.key, 1, &tested);
+        Expect(box.context.text == old_text &&
+                   (tested != FALSE) == (c.written != nullptr),
+               "emptied box: the test answers as the key will, and writes nothing");
+        const bool eaten = box.Press(c.key);
+        const bool ended = box.context.left_behind.size() > before;
+        Expect(eaten == (c.written != nullptr) && box.Shown() == c.word &&
+                   box.context.text ==
+                       (c.written ? L"xin " + std::wstring(c.written) : old_text),
+               c.message);
+        // Ended with what the key typed in it, or not ended at all.
+        Expect(ended == (c.written && !*c.word) &&
+                   (!ended || box.context.left_behind.back() == c.written),
+               "emptied box: no composition ends empty, or with the old word");
+        if (!c.written) {
+            box.Press(L'A');
+            Expect(box.Shown() == L"a" && box.context.text == L"xin a",
+                   "emptied box: a letter after the page's key starts a word");
+        }
+    }
+    {
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"|\n");
+        box.Press(L'C');
+        fixture::page = fixture::Page{L"c", 0, 1};
+        box.Press(L'H');
+        box.Press(L'A');
+        box.Press(L'O');
+        Expect(box.Press(L'2') && box.Shown() == L"ch\u00E0o" &&
+                   box.context.text == L"xin ch\u00E0o",
+               "emptied box: the next word takes its marks");
+    }
+    {
+        // Emptied again under the word typed over the first one: the store
+        // still has "xin " in front of it, and the page has nothing.
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"|\n");
+        box.Press(L'C');
+        fixture::page = fixture::Page{L"c", 0, 1};
+        box.Press(L'H');
+        fixture::page = fixture::Page{L"ch", 0, 2};
+        box.Press(L'A');
+        box.PageShows(kSuggestion);
+        Expect(box.Press(L'1') && box.Shown().empty() &&
+                   box.context.text == L"xin 1",
+               "emptied twice: 1 is a 1 the second time too");
+    }
+    {
+        // The same, on a page that shows nothing of the new word yet.
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"|\n");
+        box.Press(L'C');
+        box.Press(L'A');
+        Expect(box.Press(L'1') && box.Shown() == L"c\u00E1",
+               "emptied box, slow page: 1 is the new word's tone");
+    }
+    {
+        // Whatever else ends it - a click, the switch to English - the old
+        // word is not written back.
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"|\n");
+        fixture::held_key = VK_CONTROL;
+        Expect(!box.Press(L'A') && box.context.text == L"xin on",
+               "emptied box: a shortcut is the page's");
+        fixture::held_key = 0;
+        box.ime->CommitCompositionSync(&box.context);
+        Expect(!box.context.composed && box.context.text == L"xin ",
+               "emptied box: a commit writes nothing back");
+    }
+    {
+        // The box refuses the edit: the key is typed by the page.
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"|\n");
+        box.context.refuse_sync = true;
+        Expect(!box.Press(L'1') && box.Shown().empty(),
+               "emptied box: a refused edit leaves the key to the page");
+    }
+
+    // The page still has the word, or has not said a thing about it yet.
+    const auto goes_on = [](ComposedBox& box, const char* message) {
+        const size_t before = box.context.left_behind.size();
+        Expect(box.Press(L'1') && box.Shown() == L"\u00F3n" &&
+                   box.context.left_behind.size() == before,
+               message);
+    };
+    {
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        goes_on(box, "composed word: 1 is its tone");
+        Expect(fixture::page_requests > 0, "composed word: the page is asked");
+    }
+    {
+        ComposedBox box(L"xin |");
+        box.Type(L"ON", false);
+        goes_on(box, "slow page: nothing said of the word yet");
+    }
+    {
+        ComposedBox box(L"xin |");
+        box.Type(L"O");
+        box.Type(L"N", false);
+        goes_on(box, "slow page: a letter behind");
+    }
+    {
+        // The word before reads the same, and it is that one the page shows.
+        ComposedBox box(L"ha on on |");
+        box.Press(L'O');
+        fixture::page = fixture::Page{L"ha on", 3, 1};
+        box.Press(L'N');
+        fixture::page = fixture::Page{L"ha on ", 6, 0};
+        goes_on(box, "slow page: still at the same word before");
+    }
+    {
+        ComposedBox box(L"xin |");
+        box.Type(L"ON");
+        box.PageShows(L"xin on|\n");
+        goes_on(box, "a word the page finished and left standing is not gone");
+    }
+    {
+        ComposedBox box(L"xin |");
+        fixture::page.reset();
+        box.Type(L"ON", false);
+        goes_on(box, "no answer: the word goes on");
+    }
+    {
+        // The answer comes through a pointer: never asked of another thread's
+        // window, never read past what was given.
+        ComposedBox box(L"xin |");
+        const auto fingerprint = std::optional<std::uint64_t>(1);
+        const HWND window = fixture::GetForegroundWindow();
+        using vn_ime::PageComposition;
+        box.PageShows(L"abc|");
+        fixture::page_offset_error = 2;
+        Expect(vn_ime::AskPageComposition(window, L"on", fingerprint) ==
+                   PageComposition::Unknown,
+               "page answer: text past its end is not read");
+        fixture::page_offset_error = 0;
+        Expect(vn_ime::AskPageComposition(window, L"on", fingerprint) ==
+                   PageComposition::Gone,
+               "page answer: read when it is whole");
+        const unsigned asked = fixture::page_requests;
+        fixture::foreground_thread_matches = false;
+        Expect(vn_ime::AskPageComposition(window, L"on", fingerprint) ==
+                       PageComposition::Unknown &&
+                   fixture::page_requests == asked,
+               "page answer: another thread's window is not asked");
+        fixture::foreground_thread_matches = true;
+    }
+    {
+        ComposedBox box(L"xin |", L"CDRWnd");
+        box.Type(L"ON");
+        Expect(fixture::page_requests == 0,
+               "page answer: asked of Chromium only");
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -1774,6 +2112,7 @@ int main() {
     TestScintillaSecondPressTypesDigit();
     TestSuggestionBeforeCaretIsLeftAlone();
     TestRewriteSurvivesLostMarker();
+    TestWordThePageEmptiedAway();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

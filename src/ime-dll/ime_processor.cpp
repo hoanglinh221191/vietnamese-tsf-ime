@@ -1680,6 +1680,18 @@ HRESULT ResolveBrowserUrlTokenBeforeCaret(
     return finish(S_OK);
 }
 
+std::uint64_t FingerprintBeforeWord(std::wstring_view before_caret,
+                                    bool reached_start) noexcept {
+    return vn_ime::FingerprintTextBeforeWord(
+        before_caret, reached_start,
+        // English letters and digits too: of "swift", f is not a Vietnamese
+        // letter, and the word would be cut at it while its t was on its way.
+        [](wchar_t c) {
+            return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                   (c >= L'0' && c <= L'9') || core::rules::IsWordChar(c);
+        });
+}
+
 // What stands before the start of `at`, for vn_ime::TransitoryRewriteAllowed:
 // how many characters, up to kReconversionContextChars, and the fingerprint of
 // the text in front of the word there.
@@ -1714,16 +1726,10 @@ HRESULT ReadTextBeforeCaret(TfEditCookie ec, ITfRange* at, size_t* chars,
     }
     const size_t shifted = static_cast<size_t>(-moved);
     *chars = (std::min)(shifted, kReconversionContextChars);
-    *text_before_word = vn_ime::FingerprintTextBeforeWord(
+    *text_before_word = FingerprintBeforeWord(
         std::wstring_view(text.data(), (std::min)(static_cast<size_t>(fetched),
                                                   text.size())),
-        shifted < vn_ime::kTextBeforeWordReadChars,
-        // English letters and digits too: of "swift", f is not a Vietnamese
-        // letter, and the word would be cut at it while its t was on its way.
-        [](wchar_t c) {
-            return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-                   (c >= L'0' && c <= L'9') || core::rules::IsWordChar(c);
-        });
+        shifted < vn_ime::kTextBeforeWordReadChars);
     return S_OK;
 }
 
@@ -1734,6 +1740,73 @@ std::optional<std::uint64_t> TextBeforeWordAt(TfEditCookie ec, ITfRange* at) {
         return std::nullopt;
     }
     return text_before_word;
+}
+
+// See vn_ime::PageComposition. Asked of a window of this thread only: the
+// message carries a pointer, which another process could not follow. With
+// `learn` given, a page that shows the word says what stands in front of it.
+vn_ime::PageComposition AskPageComposition(
+    HWND hwnd, std::wstring_view word,
+    std::optional<std::uint64_t> text_before_word,
+    std::optional<std::uint64_t>* learn = nullptr) {
+    using vn_ime::PageComposition;
+    if (!hwnd ||
+        ::GetWindowThreadProcessId(hwnd, nullptr) != ::GetCurrentThreadId()) {
+        return PageComposition::Unknown;
+    }
+    const auto ask = [hwnd](RECONVERTSTRING* into, DWORD_PTR* answer) {
+        return ::SendMessageTimeoutW(
+            hwnd, WM_IME_REQUEST, IMR_DOCUMENTFEED,
+            reinterpret_cast<LPARAM>(into), SMTO_ABORTIFHUNG, 50, answer) != 0;
+    };
+    // Chromium gives this many characters on each side of the composition.
+    constexpr size_t kExtraChars = 20;
+    constexpr size_t kLargestAnswer = 16 * 1024;
+    DWORD_PTR size = 0;
+    if (!ask(nullptr, &size)) {
+        return PageComposition::Unknown;
+    }
+    if (size == 0) {
+        // An empty box has no text to feed.
+        return vn_ime::ClassifyPageComposition(
+            {}, {}, word, text_before_word,
+            [](std::wstring_view) { return std::uint64_t{0}; });
+    }
+    if (size <= sizeof(RECONVERTSTRING) || size > kLargestAnswer) {
+        return PageComposition::Unknown;
+    }
+    std::vector<BYTE> buffer(size);
+    const ErasedOnExit erase_buffer(
+        [&] { ::SecureZeroMemory(buffer.data(), buffer.size()); });
+    auto* const feed = reinterpret_cast<RECONVERTSTRING*>(buffer.data());
+    feed->dwSize = static_cast<DWORD>(size);
+    DWORD_PTR filled = 0;
+    if (!ask(feed, &filled) || filled == 0) {
+        return PageComposition::Unknown;
+    }
+    const size_t text_at = feed->dwStrOffset;
+    const size_t text_chars = feed->dwStrLen;
+    const size_t start = feed->dwCompStrOffset / sizeof(wchar_t);
+    const size_t composed = feed->dwCompStrLen;
+    if (text_at < sizeof(RECONVERTSTRING) || text_at % sizeof(wchar_t) != 0 ||
+        text_at > buffer.size() ||
+        text_chars > (buffer.size() - text_at) / sizeof(wchar_t) ||
+        start > text_chars || composed > text_chars - start) {
+        return PageComposition::Unknown;
+    }
+    const std::wstring_view text(
+        reinterpret_cast<const wchar_t*>(buffer.data() + text_at), text_chars);
+    const bool reached_start = start < kExtraChars;
+    if (learn && composed != 0 && text.substr(start, composed) == word) {
+        text_before_word =
+            FingerprintBeforeWord(text.substr(0, start), reached_start);
+        *learn = text_before_word;
+    }
+    return vn_ime::ClassifyPageComposition(
+        text.substr(0, start), text.substr(start, composed), word,
+        text_before_word, [reached_start](std::wstring_view before) {
+            return FingerprintBeforeWord(before, reached_start);
+        });
 }
 
 HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, ResolvedReconversionTarget* target) {
@@ -2153,6 +2226,9 @@ enum class EditAction {
     // The composition ends with the text it shows, and nothing at commit
     // rewrites it: no shorthand, no repair.
     FinishCompositionAsShown,
+    // One character in place of the word the page has lost:
+    // HandleKeyOverLostWord.
+    TypeOverLostWord,
     DirectRevertRaw,
     BrowserUrlReconvertTest,
     BrowserUrlReconvertApply,
@@ -3384,7 +3460,9 @@ public:
             logger::LogFormat(logger::Level::Info, L"EditAction::Commit: has_delimiter = %s", ch_ != 0 ? L"TRUE" : L"FALSE");
             ime_->shorthand_host_delimiter_consumed_ = false;
             if (ime_->HasActiveComposition()) {
-                if (ch_ == L'\xffff') {
+                if (ime_->composition_text_lost_) {
+                    // Nothing to commit; EndComposition clears it away.
+                } else if (ch_ == L'\xffff') {
                     logger::Log(logger::Level::Info, L"EditAction::Commit: received sentinel L'\\xffff', clearing composition text first to abort");
                     ComPtr<ITfRange> comp_range;
                     if (SUCCEEDED(ime_->active_composition_->GetRange(comp_range.GetAddressOf())) && comp_range) {
@@ -3855,6 +3933,11 @@ public:
             action_succeeded_ = !ime_->HasActiveComposition() ||
                 SUCCEEDED(ime_->EndComposition(
                     ec, /*apply_commit_transforms=*/false));
+        }
+        else if (action_ == EditAction::TypeOverLostWord) {
+            action_succeeded_ = ime_->HasActiveComposition() &&
+                SUCCEEDED(ime_->UpdateCompositionText(
+                    ec, pic_, range.Get(), std::wstring(1, ch_)));
         }
         else if (action_ == EditAction::DirectRevertRaw) {
             logger::Log(logger::Level::Info, L"EditAction::DirectRevertRaw");
@@ -4518,8 +4601,15 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         return S_OK;
     }
 
+    // Before anything below can end the word by writing it into the box.
+    NoticeWordThePageLost(pic);
+
     if (hotkey_claimed) {
         *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    if (HandleKeyOverLostWord(pic, wParam, lParam, true, pfEaten)) {
         return S_OK;
     }
 
@@ -4970,6 +5060,9 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
         return S_OK;
     }
 
+    // Before anything below can end the word by writing it into the box.
+    NoticeWordThePageLost(pic);
+
     BOOL hotkeyEaten = FALSE;
     if (DispatchHotkeyEvent(wParam, lParam, true, &hotkeyEaten)) {
         *pfEaten = hotkeyEaten;
@@ -4978,6 +5071,10 @@ STDMETHODIMP VietnameseIME::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPa
     // As in OnTestKeyDown: with no document focused, the key is the host's.
     if (!pic) {
         *pfEaten = FALSE;
+        return S_OK;
+    }
+
+    if (HandleKeyOverLostWord(pic, wParam, lParam, false, pfEaten)) {
         return S_OK;
     }
 
@@ -6523,7 +6620,9 @@ void VietnameseIME::NoteLastKeyInDocument(
         key.kind = LastKeyInText::TypedWord;
         // Read only where TransitoryRewriteAllowed will ask for it, and not in
         // the apps typed with injected keys, which never come to it.
-        if (IsTransitoryContext(pic) && !IsFakeBackspaceApp()) {
+        if (active_composition_ && text_before_word_from_page_) {
+            key.text_before_word = page_text_before_word_;
+        } else if (IsTransitoryContext(pic) && !IsFakeBackspaceApp()) {
             if (const auto before = MeasureTextBeforeCaret(pic)) {
                 key.text_before_word = before->text_before_word;
             }
@@ -6547,6 +6646,84 @@ void VietnameseIME::NoteLastKeyInDocument(
         return;
     }
     last_key_in_document_ = key;
+}
+
+void VietnameseIME::NoticeWordThePageLost(ITfContext* pic) {
+    if (!active_composition_ || composition_text_lost_ || !pic ||
+        IsSecureInputContext() || IsFakeBackspaceApp() || !FocusIsChromium() ||
+        !IsTransitoryContext(pic) || !last_key_in_document_ ||
+        last_key_in_document_->context != pic) {
+        return;
+    }
+    std::wstring word = engine_.GetDisplayString();
+    const vn_ime::PageComposition now = AskPageComposition(
+        GetBestFocusWindow(), word,
+        text_before_word_from_page_ ? page_text_before_word_
+                                    : last_key_in_document_->text_before_word,
+        text_before_word_from_page_ && !page_text_before_word_
+            ? &page_text_before_word_
+            : nullptr);
+    const size_t length = word.length();
+    SecureEraseString(word);
+    if (!page_composition_.Lost(now)) {
+        return;
+    }
+    logger::LogFormat(logger::Level::Info,
+                      L"The page emptied the box under a word of %zu", length);
+    composition_text_lost_ = true;
+    engine_.SecureClear();
+    // Neither the key that wrote that word nor the way back to the one before
+    // it says anything about what is in the box now.
+    last_key_in_document_.reset();
+    ClearLastCommitUndo();
+}
+
+bool VietnameseIME::HandleKeyOverLostWord(
+    ITfContext* pic, WPARAM wParam, LPARAM lParam, bool test_only,
+    BOOL* pfEaten) {
+    if (!composition_text_lost_ || !active_composition_ || !pic ||
+        IsModifierKey(wParam)) {
+        return false;
+    }
+    wchar_t ch = 0;
+    if (!HasTextShortcutModifier()) {
+        ch = wParam == VK_SPACE ? L' ' : TranslateKey(wParam, lParam);
+    }
+    if (ch < L' ' || ch == L'\x7f') {
+        // Enter, Backspace, an arrow, a shortcut: the page's, as the box is.
+        *pfEaten = FALSE;
+        return true;
+    }
+    if (test_only) {
+        *pfEaten = TRUE;
+        return true;
+    }
+    // A letter starts the next word. Anything else is typed and done with; a
+    // digit is only a mark after a letter, and so is a Telex bracket.
+    const bool starts_word = wParam >= L'A' && wParam <= L'Z';
+    ComPtr<EditSession> session;
+    session.Attach(new (std::nothrow) EditSession(
+        this, pic,
+        starts_word ? EditAction::ProcessChar : EditAction::TypeOverLostWord,
+        ch));
+    HRESULT hr = E_FAIL;
+    const HRESULT hr_req = session
+        ? pic->RequestEditSession(client_id_, session.Get(),
+                                  TF_ES_SYNC | TF_ES_READWRITE, &hr)
+        : E_OUTOFMEMORY;
+    const bool typed = SUCCEEDED(hr_req) && SUCCEEDED(hr) &&
+        session->action_succeeded();
+    logger::LogFormat(
+        logger::Level::Info,
+        L"Typed over the lost word: starts_word=%d, typed=%d, hrReq = 0x%08X, hr = 0x%08X",
+        starts_word ? 1 : 0, typed ? 1 : 0, hr_req, hr);
+    if (typed && !starts_word) {
+        // In a session of its own: written and ended in one, the page would
+        // be given the text without a composition to put it in.
+        FinishCompositionAsShown(pic);
+    }
+    *pfEaten = typed ? TRUE : FALSE;
+    return true;
 }
 
 bool VietnameseIME::FocusIsChromium() {
@@ -13188,6 +13365,10 @@ HRESULT VietnameseIME::StartComposition(
     pending_commit_caret_policy_ = CommitCaretPolicy::MoveToCompositionEnd;
     mouse_commit_pending_ = false;
     composition_placed_ = false;
+    page_composition_.Reset();
+    composition_text_lost_ = false;
+    text_before_word_from_page_ = false;
+    page_text_before_word_.reset();
 
     LogHostCompositionCapability(pic);
 
@@ -13857,6 +14038,10 @@ VietnameseIME::BuildDirectCommitTransformDecision(
 HRESULT VietnameseIME::EndComposition(
     TfEditCookie ec, bool apply_commit_transforms) {
     if (!active_composition_) return S_OK;
+    if (composition_text_lost_) {
+        // Its word is gone from the page, and is not written back.
+        return AbortComposition(ec);
+    }
 
     if (apply_commit_transforms) {
         // This path has no post-commit transaction owner. CURSOR therefore
@@ -14082,6 +14267,13 @@ HRESULT VietnameseIME::UpdateCompositionText(TfEditCookie ec, ITfContext* pic, I
     hr = comp_range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.length()));
     logger::LogFormat(logger::Level::Info, L"UpdateCompositionText: comp_range->SetText returned hr = 0x%08X", hr);
     if (FAILED(hr)) return hr;
+    if (composition_text_lost_) {
+        // Something else is in it now, and the page has that.
+        composition_text_lost_ = false;
+        page_composition_.Reset();
+        text_before_word_from_page_ = true;
+        page_text_before_word_.reset();
+    }
     
     if (display_attribute_atom_ != 0 && !IsInkscapeApp()) {
         ComPtr<ITfProperty> prop;

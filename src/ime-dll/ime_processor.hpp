@@ -1113,6 +1113,26 @@ private:
     };
     // Asked of Chromium only.
     std::optional<TextBeforeCaret> MeasureTextBeforeCaret(ITfContext* pic);
+    // Asked of Chromium for each key of a word being composed: whether the
+    // page has emptied the box under it. The composition then holds a word
+    // that is gone, and composition_text_lost_ says so until something else is
+    // written in it.
+    void NoticeWordThePageLost(ITfContext* pic);
+    // Such a composition is typed over, or left alone, and not cleared first:
+    // measured in Chromium 159, clearing and ending it before a suggested
+    // reply left the page with no selection at all, and every key after that
+    // typed nothing. True when the key needs nothing more; *pfEaten is its
+    // answer.
+    bool HandleKeyOverLostWord(
+        ITfContext* pic, WPARAM wParam, LPARAM lParam, bool test_only,
+        BOOL* pfEaten);
+    vn_ime::PageCompositionWatch page_composition_;
+    bool composition_text_lost_ = false;
+    // What is typed over a lost word stands, in Chromium's store, behind text
+    // the page has lost as well. Until that composition ends, the text in
+    // front of its word is the one the page shows, once it shows the word.
+    bool text_before_word_from_page_ = false;
+    std::optional<std::uint64_t> page_text_before_word_;
     // Whether a key may rewrite the word that ends at the caret.
     [[nodiscard]] bool TransitoryRewriteAllowed(
         ITfContext* pic, size_t chars_before_caret, wchar_t word_end,
