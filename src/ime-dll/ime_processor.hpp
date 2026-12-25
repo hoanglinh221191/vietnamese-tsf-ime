@@ -376,6 +376,7 @@ private:
     bool TypesWithOrdinaryComposition(ITfContext* pic);
     bool BackspaceReopensWordInHost(ITfContext* pic);
     bool CommittedWordStandsBeforeCaret(ITfContext* pic);
+    bool CommittedWordStandsBeforeDirectCaret() const;
     bool IsCommittedWordBefore(TfEditCookie ec, ITfRange* caret);
     bool IsExcelApp() const;
     // A text box that suggests as it is typed into: Office's NetUI boxes, the

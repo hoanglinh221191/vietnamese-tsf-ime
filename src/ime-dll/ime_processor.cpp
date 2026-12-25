@@ -4733,9 +4733,12 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
             return S_OK;
         }
 
+        // Seen to be there first, as below: Notepad++ loses a Backspace that
+        // is claimed here and then declined.
         const bool host_supported = safe_context &&
             !last_commit_undo_->is_tsf &&
-            IsNotepadPlusPlusDirectInlineFocused();
+            IsNotepadPlusPlusDirectInlineFocused() &&
+            CommittedWordStandsBeforeDirectCaret();
         if (ShouldRouteCommitUndoBackspace(*last_commit_undo_, GetTickCount64(), false, no_modifier,
                                            focus_matches, host_supported,
                                            CommitUndoFocusMode::ExactWindow, false)) {
@@ -8947,6 +8950,61 @@ bool VietnameseIME::IsCommittedWordBefore(TfEditCookie ec, ITfRange* caret) {
                        text.compare(0, word.length(), word) == 0;
     SecureEraseString(text);
     return found;
+}
+
+// The same for a field written into directly (Notepad++), which keeps no text
+// store to ask: the word stands where it was typed, and the caret after its
+// space.
+bool VietnameseIME::CommittedWordStandsBeforeDirectCaret() const {
+    if (!last_commit_undo_ || last_commit_undo_->is_tsf ||
+        last_commit_undo_->display_text.empty()) {
+        return false;
+    }
+    const HWND hwnd = last_commit_undo_->hwnd;
+    const std::wstring& word = last_commit_undo_->display_text;
+    const size_t caret = last_commit_undo_->expected_caret_offset + 1;
+
+    if (IsOwnScintillaWindow(hwnd)) {
+        constexpr UINT SCI_GETCHARAT = 2007;
+        constexpr UINT SCI_GETSELECTIONSTART = 2143;
+        constexpr UINT SCI_GETSELECTIONEND = 2145;
+        const auto ask = [hwnd](UINT message, size_t at = 0) {
+            return ::SendMessageW(hwnd, message, at, 0);
+        };
+        if (ask(SCI_GETSELECTIONSTART) != static_cast<LRESULT>(caret) ||
+            ask(SCI_GETSELECTIONEND) != static_cast<LRESULT>(caret)) {
+            return false;
+        }
+        std::string expected;
+        if (!ConvertWideToUtf8(word, expected)) {
+            SecureEraseStringUtf8(expected);
+            return false;
+        }
+        bool stands = caret > expected.length() &&
+                      static_cast<char>(ask(SCI_GETCHARAT, caret - 1)) == ' ';
+        for (size_t i = 0; stands && i < expected.length(); ++i) {
+            stands = static_cast<char>(ask(
+                         SCI_GETCHARAT, caret - 1 - expected.length() + i)) ==
+                     expected[i];
+        }
+        SecureEraseStringUtf8(expected);
+        return stands;
+    }
+
+    if (!ClassNameEquals(hwnd, L"Edit")) return false;
+    DWORD start = 0;
+    DWORD end = 0;
+    ::SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                   reinterpret_cast<LPARAM>(&end));
+    const int length = ::GetWindowTextLengthW(hwnd);
+    if (start != end || end != caret || length < 0) return false;
+    std::vector<wchar_t> text(static_cast<size_t>(length) + 1, L'\0');
+    const int copied = ::GetWindowTextW(hwnd, text.data(), static_cast<int>(text.size()));
+    const auto span = FindVerifiedTextBeforeCaretWithOptionalTrailingSpace(
+        std::wstring_view(text.data(), static_cast<size_t>((std::max)(copied, 0))),
+        caret, word);
+    SecureEraseVector(text);
+    return span && span->has_trailing_space;
 }
 
 bool VietnameseIME::ExternalReconversionAllowed(ITfContext* pic) {
@@ -16943,6 +17001,17 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
                 display_length, last_commit_undo_->raw_keys.length());
         }
 
+        // The caret right after the word, which ended without a space: an arrow
+        // key, a click. Backspace takes a letter off there. Reopening the word
+        // ate the key, nothing went, and the next letter joined the word:
+        // "nguoi72", Right, Backspace, "a" came out nguoi72a. Esc and
+        // Alt+Backspace do want the word there.
+        if (match_found && from_backspace && !has_trailing_space) {
+            SecureEraseString(matched_text);
+            ClearLastCommitUndo();
+            return false;
+        }
+
         if (match_found && verify_range) {
                     logger::LogFormat(logger::Level::Info, L"TryRestoreLastCommittedRaw (TSF) match: replacing word (len: %zu) with raw (len: %zu)",
                                       last_commit_undo_->display_text.length(), last_commit_undo_->raw_keys.length());
@@ -17468,6 +17537,13 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
     }
 
     if (hwnd != last_commit_undo_->hwnd) {
+        ClearLastCommitUndo();
+        return false;
+    }
+
+    // Backspace takes back the space after the word. Anywhere else it is the
+    // host's: right after the word, it used to put the keys in its place.
+    if (resume_after_boundary && !CommittedWordStandsBeforeDirectCaret()) {
         ClearLastCommitUndo();
         return false;
     }

@@ -1921,6 +1921,13 @@ LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
             start = at;
             end = static_cast<size_t>(lparam);
             return 0;
+        case 2162: {
+            struct Span { LONG_PTR from, to; char* into; };
+            const auto& span = *reinterpret_cast<const Span*>(lparam);
+            const std::string part = text.substr(static_cast<size_t>(span.from), static_cast<size_t>(span.to - span.from));
+            std::memcpy(span.into, part.c_str(), part.size() + 1);
+            return static_cast<LRESULT>(part.size());
+        }
         case 2170: {
             const char* with = reinterpret_cast<const char*>(lparam);
             text.replace(start, end - start, with);
@@ -2672,6 +2679,150 @@ void TestBackspaceReopensWordInOrdinaryApps() {
     }
 }
 
+// A word that ended without a space - an arrow key, a click - and Backspace
+// right after it. The word used to be reopened and the key eaten, in an
+// application that calls only OnKeyDown: Chromium and RichEdit (Notepad).
+void TestBackspaceAfterWordWithoutSpace() {
+    for (const bool transitory : {true, false}) {
+        ComposedBox box(L"xin |", transitory ? L"Chrome_WidgetWin_1" : L"LifecycleTestControl");
+        box.context.transitory = transitory;
+        if (!transitory) fixture::page.reset();
+        box.Type(L"NGUOI72", transitory);
+        box.ime->CommitCompositionSync(&box.context);
+        if (transitory) box.PageCatchesUp();
+        Expect(!box.context.composed && box.ime->last_commit_undo_ &&
+                   box.context.text == L"xin ng\u01B0\u1EDDi",
+               "Backspace, no space: the fixture has a word that has ended");
+        Expect(!box.Press(VK_BACK) && !box.ime->HasActiveComposition() &&
+                   box.ime->engine_.GetRawString().empty() &&
+                   box.context.text == L"xin ng\u01B0\u1EDDi",
+               transitory ? "Backspace, no space: the page's own in Chromium"
+                          : "Backspace, no space: the application's own in RichEdit");
+    }
+    {
+        // Esc does want the word there: it gives its keys back.
+        ComposedBox box(L"xin |", L"LifecycleTestControl");
+        fixture::page.reset();
+        box.context.transitory = false;
+        box.Type(L"NGUOI72", false);
+        box.ime->CommitCompositionSync(&box.context);
+        Expect(box.ime->TryRestoreLastCommittedRaw(1, &box.context, false, true) &&
+                   box.context.text == L"xin nguoi72",
+               "Backspace, no space: the keys are still given back on request");
+    }
+}
+
+// Notepad++, typed into directly, asks OnTestKeyDown first and loses a key that
+// is claimed there and then declined. With the caret right after the word the
+// Backspace put the word's keys in its place.
+void TestBackspaceInScintillaNeedsTheSpace() {
+    fixture::Reset();
+    fixture::process_name = L"notepad++.exe";
+    fixture::window_class = L"Scintilla";
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = tiny_scintilla::Proc;
+    window_class.hInstance = ::GetModuleHandleW(nullptr);
+    window_class.lpszClassName = L"NeokeyTinyScintilla";
+    ::RegisterClassW(&window_class);
+    const HWND editor = ::CreateWindowExW(
+        0, window_class.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr,
+        nullptr, window_class.hInstance, nullptr);
+    Expect(editor != nullptr, "Backspace in Scintilla: the stand-in window is created");
+    if (!editor) return;
+    fixture::focus_window = editor;
+    fixture::edit_answers = true;  // no password character
+    struct Case { const char* text; size_t caret; bool claimed; const char* after; const char* what; };
+    // "ng\u01B0\u1EDDi" is eight bytes.
+    const char* const word = "ng\xC6\xB0\xE1\xBB\x9Di ";
+    for (const Case& c : {
+             Case{word, 9, true, "ng\xC6\xB0\xE1\xBB\x9Di", "Backspace in Scintilla: the space after the word goes"},
+             Case{word, 8, false, word, "Backspace in Scintilla: not right after the word"},
+             Case{word, 7, false, word, "Backspace in Scintilla: not inside the word"},
+             Case{"ng\xC6\xB0\xE1\xBB\x9Di  ", 10, false, "ng\xC6\xB0\xE1\xBB\x9Di  ", "Backspace in Scintilla: not after a second space"},
+             Case{"ng\xC6\xB0\xE1\xBB\x9Di.", 9, false, "ng\xC6\xB0\xE1\xBB\x9Di.", "Backspace in Scintilla: not after a full stop"},
+             Case{"ng\xC6\xB0\xE1\xBB\x9Dn ", 9, false, "ng\xC6\xB0\xE1\xBB\x9Dn ", "Backspace in Scintilla: not after another word"}}) {
+        for (const bool asked_first : {true, false}) {
+            tiny_scintilla::text = c.text;
+            tiny_scintilla::start = tiny_scintilla::end = c.caret;
+            Context context;
+            ImeOwner ime;
+            ime->host_process_name_ = L"notepad++.exe";
+            ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+            ime->OnPushContext(&context);
+            vn_ime::CommitUndoEntry entry;
+            entry.raw_keys = L"nguoi72";
+            entry.display_text = L"ng\u01B0\u1EDDi";
+            entry.method = vn_ime::core::InputMethod::VNI;
+            entry.committed_tick = fixture::tick;
+            entry.hwnd = editor;
+            entry.is_tsf = false;
+            entry.expected_caret_offset = 8;
+            ime->last_commit_undo_ = entry;
+            BOOL eaten = FALSE;
+            fixture::tick += 100;
+            if (asked_first) ime->OnTestKeyDown(&context, VK_BACK, 1, &eaten);
+            const bool claimed = eaten != FALSE;
+            if (claimed || !asked_first) ime->OnKeyDown(&context, VK_BACK, 1, &eaten);
+            Expect((!asked_first || claimed == c.claimed) &&
+                       (eaten != FALSE) == c.claimed &&
+                       tiny_scintilla::text == c.after, c.what);
+        }
+    }
+    fixture::focus_window = nullptr;
+    ::DestroyWindow(editor);
+    ::UnregisterClassW(window_class.lpszClassName, window_class.hInstance);
+}
+
+// The Notepad of before Windows 11: an Edit control, typed into directly.
+void TestBackspaceInDirectEditNeedsTheSpace() {
+    fixture::Reset();
+    fixture::process_name = L"notepad.exe";
+    fixture::window_class = L"Edit";
+    const HWND edit = ::CreateWindowExW(
+        0, L"Edit", L"", WS_POPUP | ES_MULTILINE, 0, 0, 800, 40, nullptr,
+        nullptr, ::GetModuleHandleW(nullptr), nullptr);
+    fixture::focus_window = edit;
+    fixture::edit_answers = true;
+    struct Case { const wchar_t* text; int from; int to; bool stands; };
+    for (const Case& c : {Case{L"ng\u01B0\u1EDDi ", 6, 6, true},
+                          Case{L"ng\u01B0\u1EDDi ", 5, 5, false},
+                          Case{L"ng\u01B0\u1EDDi  ", 7, 7, false},
+                          Case{L"ng\u01B0\u1EDDi.", 6, 6, false},
+                          Case{L"ng\u01B0\u1EDDn ", 6, 6, false},
+                          Case{L"ng\u01B0\u1EDDi ", 2, 6, false}}) {
+        ::SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(c.text));
+        ::SendMessageW(edit, EM_SETSEL, c.from, c.to);
+        Context context;
+        ImeOwner ime;
+        ime->host_process_name_ = L"notepad.exe";
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+        ime->OnPushContext(&context);
+        vn_ime::CommitUndoEntry entry;
+        entry.raw_keys = L"nguoi72";
+        entry.display_text = L"ng\u01B0\u1EDDi";
+        entry.method = vn_ime::core::InputMethod::VNI;
+        entry.committed_tick = fixture::tick;
+        entry.hwnd = edit;
+        entry.is_tsf = false;
+        entry.expected_caret_offset = 5;
+        ime->last_commit_undo_ = entry;
+        BOOL eaten = FALSE;
+        fixture::tick += 100;
+        ime->OnTestKeyDown(&context, VK_BACK, 1, &eaten);
+        Expect((eaten != FALSE) == c.stands,
+               "Backspace in an Edit: claimed only after the word and its space");
+        if (eaten) ime->OnKeyDown(&context, VK_BACK, 1, &eaten);
+        wchar_t shown[16] = {};
+        ::SendMessageW(edit, WM_GETTEXT, 16, reinterpret_cast<LPARAM>(shown));
+        Expect(std::wstring_view(shown) ==
+                   (c.stands ? std::wstring_view(L"ng\u01B0\u1EDDi")
+                             : std::wstring_view(c.text)),
+               "Backspace in an Edit: the word is never replaced with its keys");
+    }
+    fixture::focus_window = nullptr;
+    ::DestroyWindow(edit);
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -2717,6 +2868,9 @@ int main() {
     TestLongEditGoesOutInParts();
     TestAutoCapitalLeavesTextAfterCaret();
     TestBackspaceReopensWordInOrdinaryApps();
+    TestBackspaceAfterWordWithoutSpace();
+    TestBackspaceInScintillaNeedsTheSpace();
+    TestBackspaceInDirectEditNeedsTheSpace();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);
