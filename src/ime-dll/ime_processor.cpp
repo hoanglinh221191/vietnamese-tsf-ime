@@ -1413,8 +1413,13 @@ public:
 
     STDMETHODIMP Clone(IEnumTfDisplayAttributeInfo** ppEnum) override {
         if (!ppEnum) return E_INVALIDARG;
-        *ppEnum = new (std::nothrow) VietnameseEnumDisplayAttributeInfo(line_style_);
-        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+        auto* const copy =
+            new (std::nothrow) VietnameseEnumDisplayAttributeInfo(line_style_);
+        if (copy) {
+            copy->index_ = index_;
+        }
+        *ppEnum = copy;
+        return copy ? S_OK : E_OUTOFMEMORY;
     }
 
     STDMETHODIMP Next(ULONG celt, ITfDisplayAttributeInfo** rgelt, ULONG* pceltFetched) override {
@@ -1426,9 +1431,9 @@ public:
             if (!rgelt[0]) return E_OUTOFMEMORY;
             index_ = 1;
             if (pceltFetched) *pceltFetched = 1;
-            return S_OK;
+            return celt == 1 ? S_OK : S_FALSE;
         }
-        return S_FALSE;
+        return celt == 0 ? S_OK : S_FALSE;
     }
 
     STDMETHODIMP Reset() override {
@@ -1437,12 +1442,9 @@ public:
     }
 
     STDMETHODIMP Skip(ULONG celt) override {
-        index_ += celt;
-        if (index_ > 1) {
-            index_ = 1;
-            return S_FALSE;
-        }
-        return S_OK;
+        const ULONG left = 1 - index_;
+        index_ += (std::min)(celt, left);
+        return celt <= left ? S_OK : S_FALSE;
     }
 
 private:
@@ -12328,6 +12330,11 @@ DWORD WINAPI SendDelayedNativeKeyThread(LPVOID parameter) {
     std::unique_ptr<DelayedNativeKey> key(
         static_cast<DelayedNativeKey*>(parameter));
     const HMODULE module = key->module;
+    const auto leave = [&key, module] {
+        key.reset();
+        ClassFactory::DecrementActiveObjects();
+        ::FreeLibraryAndExitThread(module, 0);
+    };
     ::Sleep(60);
 
     // The focus moved during the wait - another window, another field: the
@@ -12343,8 +12350,7 @@ DWORD WINAPI SendDelayedNativeKeyThread(LPVOID parameter) {
         logger::LogFormat(logger::Level::Warning,
             L"SendSyntheticNativeKey (delayed): the focus moved during the wait; key 0x%02X dropped",
             vn_ime::LoggableVirtualKey(key->vk));
-        key.reset();
-        ::FreeLibraryAndExitThread(module, 0);
+        leave();
         return 0;
     }
 
@@ -12393,8 +12399,7 @@ DWORD WINAPI SendDelayedNativeKeyThread(LPVOID parameter) {
             logger::Log(logger::Level::Info, L"SendSyntheticNativeKey: fallback to PostMessage dispatched");
         }
     }
-    key.reset();
-    ::FreeLibraryAndExitThread(module, 0);
+    leave();
     return 0;
 }
 
@@ -12429,12 +12434,19 @@ void VietnameseIME::SendSyntheticNativeKey(WORD vk) {
                     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&SendDelayedNativeKeyThread),
                     &key->module)) {
+                // Counted as an object of this DLL's until it ends.
+                // DllCanUnloadNow shuts the log down when there is none, and a
+                // line written by the thread after that would start the log's
+                // own thread again, to be joined under the loader lock when
+                // this one lets go of the DLL.
+                ClassFactory::IncrementActiveObjects();
                 const HANDLE thread = ::CreateThread(
                     nullptr, 0, SendDelayedNativeKeyThread, key, 0, nullptr);
                 if (thread) {
                     ::CloseHandle(thread);
                     return;
                 }
+                ClassFactory::DecrementActiveObjects();
                 ::FreeLibrary(key->module);
             }
             delete key;
@@ -15534,7 +15546,7 @@ LRESULT CALLBACK VietnameseIME::MouseHookSubclassProc(HWND hWnd, UINT uMsg, WPAR
                 }
                 if (!ime->IsBrowserProcess()) {
                     ComPtr<ITfDocumentMgr> doc_mgr;
-                    if (SUCCEEDED(ime->thread_mgr_->GetFocus(doc_mgr.GetAddressOf())) && doc_mgr) {
+                    if (ime->thread_mgr_ && SUCCEEDED(ime->thread_mgr_->GetFocus(doc_mgr.GetAddressOf())) && doc_mgr) {
                         ComPtr<ITfContext> context;
                         if (SUCCEEDED(doc_mgr->GetTop(context.GetAddressOf())) && context) {
                             ime->pending_commit_caret_policy_ = CommitCaretPolicy::PreserveHostSelection;
@@ -15552,7 +15564,7 @@ LRESULT CALLBACK VietnameseIME::MouseHookSubclassProc(HWND hWnd, UINT uMsg, WPAR
 
 void VietnameseIME::CommitActiveCompositionFromHook() {
     if (IsBrowserProcess()) return;
-    if (!active_composition_) return;
+    if (!active_composition_ || !thread_mgr_) return;
     ComPtr<ITfDocumentMgr> doc_mgr;
     if (SUCCEEDED(thread_mgr_->GetFocus(doc_mgr.GetAddressOf())) && doc_mgr) {
         ComPtr<ITfContext> context;

@@ -1717,6 +1717,36 @@ void TestEscInWordIsQueued() {
     Expect(context.text == L"as", "Esc in Word: and gives the keys back");
 }
 
+// TSF walks the display attributes with these.
+void TestDisplayAttributeEnumerator() {
+    vn_ime::ComPtr<IEnumTfDisplayAttributeInfo> list;
+    list.Attach(new vn_ime::VietnameseEnumDisplayAttributeInfo(TF_LS_DOT));
+    ITfDisplayAttributeInfo* found[2] = {};
+    ULONG count = 9;
+    Expect(list->Next(2, found, &count) == S_FALSE && count == 1 && found[0],
+           "display attributes: asked for two, one is given and said to be short");
+    if (found[0]) found[0]->Release();
+    found[0] = nullptr;
+    vn_ime::ComPtr<IEnumTfDisplayAttributeInfo> copy;
+    Expect(list->Clone(copy.GetAddressOf()) == S_OK &&
+               copy->Next(1, found, &count) == S_FALSE && count == 0,
+           "display attributes: a copy goes on from where the list was");
+    if (found[0]) found[0]->Release();
+    found[0] = nullptr;
+    Expect(list->Skip(0xFFFFFFFFu) == S_FALSE &&
+               list->Next(1, found, &count) == S_FALSE && count == 0,
+           "display attributes: skipping past the end stays at the end");
+    if (found[0]) found[0]->Release();
+    found[0] = nullptr;
+    list->Reset();
+    Expect(list->Skip(1) == S_OK && list->Skip(1) == S_FALSE,
+           "display attributes: there is one to skip");
+    list->Reset();
+    Expect(list->Next(1, found, &count) == S_OK && count == 1,
+           "display attributes: and one to give after a reset");
+    if (found[0]) found[0]->Release();
+}
+
 // An application asks the function provider for ITfFnReconversion the way TSF
 // documents it: group GUID_NULL, the interface's own IID. The IID used to be a
 // made-up one and the group had to be that IID, so no caller ever got it.
@@ -2508,6 +2538,7 @@ int main() {
     TestBackspaceReadsOnlyTransitoryText();
     TestEscRefusedLeavesNoGuard();
     TestEscInWordIsQueued();
+    TestDisplayAttributeEnumerator();
     TestExternalReconversionReachable();
     TestExternalReconversionLimitedToCompositionHosts();
     TestExplorerRenameTypesDigit();
