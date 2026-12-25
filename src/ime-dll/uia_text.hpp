@@ -159,6 +159,12 @@ inline bool ReadFocusedText(size_t max_chars, FocusedText* out) {
     if (!out) {
         return false;
     }
+    if (!out->text.empty()) {
+        ::SecureZeroMemory(out->text.data(),
+                           out->text.size() * sizeof(wchar_t));
+        out->text.clear();
+    }
+    out->selection_start = out->selection_end = 0;
     IUIAutomation* automation = detail::ThreadAutomation();
     if (!automation) {
         return false;
@@ -225,11 +231,6 @@ inline bool ReadFocusedText(size_t max_chars, FocusedText* out) {
         return false;
     }
 
-    if (!out->text.empty()) {
-        ::SecureZeroMemory(out->text.data(),
-                           out->text.size() * sizeof(wchar_t));
-        out->text.clear();
-    }
     out->text.assign(content.value, length);
     out->selection_start = *start;
     out->selection_end = *end;

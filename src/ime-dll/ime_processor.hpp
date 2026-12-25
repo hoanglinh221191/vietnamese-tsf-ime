@@ -408,11 +408,13 @@ private:
     bool HostTextStoreContradictsControl() const;
     HWND host_store_probe_hwnd_ = nullptr;
     bool host_store_probe_saw_no_text_ = false;
-    // Some probe on this thread has read text through the host's store, so its
-    // store is a real one and "no text" from it means an empty field. Never
-    // cleared: the service lives in one process, and a stub store (Telegram's)
-    // never describes text at all.
+    // Some probe on this thread has read text through the store of a window of
+    // the class last probed, so that store is a real one and "no text" from it
+    // means an empty field. By class, because one program can have both kinds:
+    // Telegram's own windows have a stub store that never describes text, and
+    // the file dialog it opens has a real one.
     bool host_store_has_described_text_ = false;
+    std::vector<std::wstring> window_classes_with_text_;
     bool IsExplorerNativeSurfaceFocused(ITfContext* pic) const;
     // The user-listed counterpart of IsExplorerNativeSurfaceWindow, so a file
     // manager with its own list control needs a settings line rather than a

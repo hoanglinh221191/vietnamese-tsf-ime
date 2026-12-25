@@ -9961,9 +9961,23 @@ void VietnameseIME::NoteHostTextStoreProbe(
     bool host_reported_no_text, bool host_described_text) {
     host_store_probe_hwnd_ = GetBestFocusWindow();
     host_store_probe_saw_no_text_ = host_reported_no_text;
-    if (host_described_text) {
-        host_store_has_described_text_ = true;
+    if (!host_reported_no_text && !host_described_text) {
+        return;
     }
+    const std::wstring window_class = GetClassNameOrEmpty(host_store_probe_hwnd_);
+    const bool known = std::find(
+        window_classes_with_text_.begin(), window_classes_with_text_.end(),
+        window_class) != window_classes_with_text_.end();
+    // A program has a handful of these. A long list is one that makes the
+    // names up as it goes, and is started over.
+    constexpr size_t kMaxWindowClassesWithText = 32;
+    if (host_described_text && !known) {
+        if (window_classes_with_text_.size() >= kMaxWindowClassesWithText) {
+            window_classes_with_text_.clear();
+        }
+        window_classes_with_text_.push_back(window_class);
+    }
+    host_store_has_described_text_ = known || host_described_text;
 }
 
 // True when the host's text store disagrees with the control it is supposed to
@@ -11687,7 +11701,10 @@ bool VietnameseIME::TryUiaReconversion(ITfContext* pic, wchar_t ch, bool apply) 
         rewritten.reserve(edit->replacement.length() + kept_count);
         rewritten.assign(edit->replacement);
         rewritten.append(focused.text, edit->end, kept_count);
-        SendSyntheticEditBatch(erase_count, rewritten);
+        // Refused, the text is as it was and the key goes to it as typed.
+        if (!SendSyntheticEditBatch(erase_count, rewritten)) {
+            return false;
+        }
         ResetDirectInlineState();
         // The caret ends up after everything typed, wherever the edit would
         // have left it.

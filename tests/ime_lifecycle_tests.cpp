@@ -1309,6 +1309,22 @@ void TestUiaReconversionOnEmptyFields() {
     ime->NoteHostTextStoreProbe(true, false);
     Expect(!ime->UiaReconversionMayHelp(),
            "UIA: a store that has described text is taken at its word");
+    // Telegram opens a file dialog: its boxes describe their text, and that
+    // says nothing about the chat box, which never does.
+    fixture::window_class = L"Qt51517QWindowIcon";
+    ime->NoteHostTextStoreProbe(true, false);
+    Expect(ime->UiaReconversionMayHelp(),
+           "UIA: another kind of window is judged by its own store");
+    fixture::window_class = L"LifecycleTestControl";
+    ime->NoteHostTextStoreProbe(true, false);
+    Expect(!ime->UiaReconversionMayHelp(),
+           "UIA: and the first kind is still known to describe text");
+    for (int i = 0; i < 100; ++i) {
+        fixture::window_class = L"Made" + std::to_wstring(i);
+        ime->NoteHostTextStoreProbe(false, true);
+    }
+    Expect(ime->window_classes_with_text_.size() <= 32,
+           "UIA: the list of kinds does not grow without end");
     vn_ime::uia::ReleaseThreadAutomation();
 }
 
