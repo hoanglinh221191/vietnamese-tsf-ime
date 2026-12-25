@@ -312,6 +312,17 @@ void SecureEraseString(std::wstring& value) {
     }
 }
 
+// `text` with `last` after it, in a buffer sized for both. Grown by one, a
+// string that is full moves to a larger buffer and frees the old one with the
+// typed text still in it.
+std::wstring WithLastChar(const std::wstring& text, wchar_t last) {
+    std::wstring result;
+    result.reserve(text.length() + 1);
+    result.assign(text);
+    result.push_back(last);
+    return result;
+}
+
 class SensitiveWString final {
 public:
     SensitiveWString() = default;
@@ -7223,8 +7234,7 @@ bool VietnameseIME::AdoptExcelNativePrefix(ITfContext* pic, wchar_t ch) {
         ? DeleteClearsOnlySuggestion(GetBestFocusWindow())
         : excel_native_prefix_opened_editor_;
 
-    std::wstring raw = excel_native_prefix_keys_;
-    raw.push_back(ch);
+    std::wstring raw = WithLastChar(excel_native_prefix_keys_, ch);
     // Those characters are about to leave the cell and become the composition,
     // so they stop counting as text the caret sits behind.
     if (!completing_box) {
@@ -7364,11 +7374,6 @@ void VietnameseIME::ClearExcelEditEntryResume() noexcept {
             g_excel_edit_entry_resume_timer = {};
         }
     }
-    // One reference covers the whole sequence, however many ticks it took.
-    if (excel_edit_entry_ref_held_) {
-        excel_edit_entry_ref_held_ = false;
-        Release();
-    }
     excel_edit_entry_pending_backspaces_ = 0;
     if (excel_edit_entry_resume_) {
         SecureEraseString(excel_edit_entry_resume_->raw_keys);
@@ -7376,6 +7381,12 @@ void VietnameseIME::ClearExcelEditEntryResume() noexcept {
         excel_edit_entry_resume_.reset();
     }
     excel_edit_entry_resume_context_.Reset();
+    // One reference covers the whole sequence, however many ticks it took. It
+    // can be the last one, so nothing of this object is touched after it.
+    if (excel_edit_entry_ref_held_) {
+        excel_edit_entry_ref_held_ = false;
+        Release();
+    }
 }
 
 bool VietnameseIME::RequestExcelEditEntryResume(ITfContext* pic) {
@@ -7388,8 +7399,13 @@ bool VietnameseIME::RequestExcelEditEntryResume(ITfContext* pic) {
     ComPtr<ITfContext> context(pic);
     // One attempt: whatever happens below, the Backspaces are already gone and
     // this state must not be replayed against a document that moved on.
-    const std::wstring raw = excel_edit_entry_resume_->raw_keys;
-    const std::wstring display = excel_edit_entry_resume_->display_text;
+    std::wstring raw = excel_edit_entry_resume_->raw_keys;
+    std::wstring display = excel_edit_entry_resume_->display_text;
+    std::wstring restored;
+    const core::TextsZeroedOnExit erased_copies(raw, display, restored);
+    // The clear below lets go of the reference the sequence held, and there is
+    // work for this object after it.
+    const ComPtr<VietnameseIME> keep_alive(this);
     ClearExcelEditEntryResume();
 
     if (!context) {
@@ -7403,7 +7419,7 @@ bool VietnameseIME::RequestExcelEditEntryResume(ITfContext* pic) {
         }
         return engine_.GetDisplayString();
     };
-    std::wstring restored = replay_into_engine();
+    restored = replay_into_engine();
     // The engine has to land back on the text the user is looking at. A commit
     // can have transformed it - a speller correction, say - and replaying the
     // raw keys would then put different characters on screen. Restore what was
@@ -7415,15 +7431,13 @@ bool VietnameseIME::RequestExcelEditEntryResume(ITfContext* pic) {
             L"Excel edit-entry resume: engine replay differs from the committed text (%zu vs %zu chars)",
             restored.length(), display.length());
     }
-    const std::wstring text = engine_matches ? restored : display;
+    const std::wstring& text = engine_matches ? restored : display;
     engine_.Clear();
 
     ComPtr<EditSession> session;
     session.Attach(new (std::nothrow) EditSession(
         this, context.Get(), EditAction::StartCompositionWithText, text));
     if (!session) {
-        SecureEraseString(restored);
-        engine_.Clear();
         return false;
     }
     HRESULT hr = S_OK;
@@ -7444,7 +7458,6 @@ bool VietnameseIME::RequestExcelEditEntryResume(ITfContext* pic) {
     } else {
         engine_.Clear();
     }
-    SecureEraseString(restored);
     return restored_ok;
 }
 
@@ -7551,6 +7564,7 @@ wchar_t VietnameseIME::ExcelEditEntryKeyToHold(WPARAM wParam, LPARAM lParam) {
         excel_edit_entry_pending_backspaces_ == 0 ||
         excel_edit_entry_resume_->raw_keys.length() >=
             kMaxExcelEditEntryHeldKeys ||
+        typing_mode_ != 0 || IsSecureInputContext() ||
         HasTextShortcutModifier() ||
         !IsValidCompositionKey(wParam, engine_.GetInputMethod())) {
         return 0;
@@ -7563,11 +7577,7 @@ void VietnameseIME::HoldKeyBehindExcelEditEntryErase(wchar_t ch) {
         return;
     }
     ExcelEditEntryResume& entry = *excel_edit_entry_resume_;
-    // Sized first, so no buffer holding the keys is let go part-filled.
-    std::wstring raw;
-    raw.reserve(entry.raw_keys.length() + 1);
-    raw.assign(entry.raw_keys);
-    raw.push_back(ch);
+    std::wstring raw = WithLastChar(entry.raw_keys, ch);
     // The engine holds nothing while the sequence runs: the edit session at
     // its end writes the word, and resets the engine on its way through.
     engine_.Clear();
@@ -7576,12 +7586,14 @@ void VietnameseIME::HoldKeyBehindExcelEditEntryErase(wchar_t ch) {
     }
     std::wstring display = engine_.GetDisplayString();
     engine_.Clear();
+    // Copied, not moved: a short string moved from keeps its characters.
     SecureEraseString(entry.raw_keys);
-    entry.raw_keys = std::move(raw);
+    entry.raw_keys.assign(raw);
     if (!display.empty()) {
         SecureEraseString(entry.display_text);
-        entry.display_text = std::move(display);
+        entry.display_text.assign(display);
     }
+    SecureEraseString(raw);
     SecureEraseString(display);
     logger::LogFormat(
         logger::Level::Info,
@@ -7615,7 +7627,8 @@ VOID CALLBACK VietnameseIME::ExcelEditEntryResumeTimerProc(
     }
     g_excel_edit_entry_resume_timer = {};
 
-    VietnameseIME* const ime = registration.owner;
+    // The reference the sequence holds goes while it is being finished below.
+    const ComPtr<VietnameseIME> ime(registration.owner);
     ime->excel_edit_entry_resume_timer_id_ = 0;
     ime->excel_edit_entry_resume_thread_id_ = 0;
 

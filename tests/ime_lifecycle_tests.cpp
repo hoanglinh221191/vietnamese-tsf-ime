@@ -1182,7 +1182,45 @@ void TestExcelKeyOvertakingErase() {
     ime->excel_edit_entry_pending_backspaces_ = 0;
     Expect(ime->ExcelEditEntryKeyToHold('R', 0) == 0,
            "Excel: once the erase has come back, letters carry on as usual");
+    // The word stays in the cell as it is in English and in a password field:
+    // a key typed there is the application's.
+    ime->excel_edit_entry_pending_backspaces_ = 1;
+    Expect(ime->ExcelEditEntryKeyToHold('R', 0) == L'r',
+           "Excel: with the erase still out, a letter is held");
+    ime->typing_mode_ = 1;
+    Expect(ime->ExcelEditEntryKeyToHold('R', 0) == 0,
+           "Excel: no letter is held in English mode");
+    ime->typing_mode_ = 0;
+    ime->is_password_field_ = true;
+    Expect(ime->ExcelEditEntryKeyToHold('R', 0) == 0,
+           "Excel: nor in a password field");
+    ime->is_password_field_ = false;
     ime->ClearExcelEditEntryResume();
+}
+
+// The sequence holds a reference of its own, and it can be the last one: the
+// object goes with it, and nothing of it is touched afterwards (which only a
+// build with AddressSanitizer sees).
+void TestExcelSequenceHoldsLastReference() {
+    for (const bool settle : {false, true}) {
+        fixture::Reset();
+        Context cell;
+        const ULONG before = vn_ime::ClassFactory::GetActiveObjects();
+        auto* const ime = new vn_ime::VietnameseIME;
+        vn_ime::VietnameseIME::ExcelEditEntryResume entry;
+        entry.raw_keys = L"thuwowng";
+        entry.display_text = L"th\u01B0\u01A1ng";
+        entry.phase = vn_ime::VietnameseIME::ExcelEditEntryPhase::Erasing;
+        ime->excel_edit_entry_resume_ = std::move(entry);
+        ime->excel_edit_entry_ref_held_ = true;
+        if (settle) {
+            ime->SettleExcelEditEntryResume(&cell);
+        } else {
+            ime->ClearExcelEditEntryResume();
+        }
+        Expect(vn_ime::ClassFactory::GetActiveObjects() == before,
+               "Excel: the last reference going takes the service with it");
+    }
 }
 
 // `="Việt"`: the word still being composed when the string is closed counts
@@ -2251,6 +2289,7 @@ int main() {
     TestTrayChoiceDuringPendingRestore();
     TestFailedLocalRestorePersistence();
     TestExcelKeyOvertakingErase();
+    TestExcelSequenceHoldsLastReference();
     TestExcelClosingQuoteCountsComposingWord();
     TestShortcutEndsDirectInlineWord();
     TestUiaReconversionOnEmptyFields();
