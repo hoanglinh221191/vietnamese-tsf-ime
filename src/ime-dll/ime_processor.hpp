@@ -373,6 +373,10 @@ private:
     bool EnsureInputScopeForReconversion(ITfContext* pic);
     bool ExternalReconversionAllowedInHost();
     bool ExternalReconversionAllowed(ITfContext* pic);
+    bool TypesWithOrdinaryComposition(ITfContext* pic);
+    bool BackspaceReopensWordInHost(ITfContext* pic);
+    bool CommittedWordStandsBeforeCaret(ITfContext* pic);
+    bool IsCommittedWordBefore(TfEditCookie ec, ITfRange* caret);
     bool IsExcelApp() const;
     // A text box that suggests as it is typed into: Office's NetUI boxes, the
     // font box among them. See core::DecideCompletingBoxKey.

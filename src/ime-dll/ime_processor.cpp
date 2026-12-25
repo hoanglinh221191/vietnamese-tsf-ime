@@ -2238,6 +2238,9 @@ enum class EditAction {
     SelectionIsNonEmpty,
     MeasureTextBeforeCaret,
     ReadExcelFormulaPrefix,
+    // Whether the word committed last, and the space after it, stand right
+    // before the caret: CommittedWordStandsBeforeCaret.
+    FindCommittedWord,
     RestoreRaw,
     RestoreRawBackspace,
     // The committed word replaced by the keys that typed it, the space after it
@@ -2273,6 +2276,7 @@ constexpr bool IsReadOnlyEditAction(EditAction action) noexcept {
         case EditAction::SelectionIsNonEmpty:
         case EditAction::MeasureTextBeforeCaret:
         case EditAction::ReadExcelFormulaPrefix:
+        case EditAction::FindCommittedWord:
         case EditAction::BrowserUrlReconvertTest:
             return true;
         default:
@@ -2722,6 +2726,15 @@ public:
                 return hrRead;
             }
             action_succeeded_ = true;
+            return S_OK;
+        }
+
+        if (action_ == EditAction::FindCommittedWord) {
+            BOOL selection_empty = FALSE;
+            action_succeeded_ =
+                SUCCEEDED(range->IsEmpty(ec, &selection_empty)) &&
+                selection_empty &&
+                ime_->IsCommittedWordBefore(ec, range.Get());
             return S_OK;
         }
 
@@ -4726,6 +4739,25 @@ STDMETHODIMP VietnameseIME::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         if (ShouldRouteCommitUndoBackspace(*last_commit_undo_, GetTickCount64(), false, no_modifier,
                                            focus_matches, host_supported,
                                            CommitUndoFocusMode::ExactWindow, false)) {
+            *pfEaten = TRUE;
+            return S_OK;
+        }
+        // An ordinary application that asks here first, as WPF does:
+        // OnKeyDown reopens the word with the keys that typed it, as it does
+        // in Chromium and in RichEdit (Notepad), which call only that sink.
+        // The host used to take the space off by itself, and the next key had
+        // only the text to go by: "coff", Space, Backspace, "ee" was coefe.
+        // A corrected word is left to Smart Undo, or alone with that off:
+        // its keys would show it without the correction.
+        if (safe_context && same_entry_context &&
+            last_commit_undo_->transform_kind ==
+                CommitUndoEntry::TransformKind::None &&
+            ShouldRouteCommitUndoBackspace(
+                *last_commit_undo_, GetTickCount64(), false, no_modifier,
+                focus_matches, last_commit_undo_->is_tsf,
+                CommitUndoFocusMode::ExactWindow, false) &&
+            BackspaceReopensWordInHost(pic) &&
+            CommittedWordStandsBeforeCaret(pic)) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -8859,10 +8891,66 @@ bool VietnameseIME::ExternalReconversionAllowedInHost() {
            !IsWordTsfInlineApp() && !IsTelegramProcess();
 }
 
+// The same question for one document of such an application.
+bool VietnameseIME::TypesWithOrdinaryComposition(ITfContext* pic) {
+    return pic && ExternalReconversionAllowedInHost() &&
+           !IsCurrentAppBlocked(pic) && !IsTransitoryContext(pic) &&
+           !IsNotepadPlusPlusDirectInlineFocused() && !IsDirectCommitApp();
+}
+
+// Where Backspace after "word " reopens the word although the host asks
+// OnTestKeyDown first. Not in Explorer, whose rename box is written into
+// directly, nor in a browser that asks first (Firefox), where the text belongs
+// to the page's own editor: neither has been tried.
+bool VietnameseIME::BackspaceReopensWordInHost(ITfContext* pic) {
+    return !IsBrowserProcess() && TypesWithOrdinaryComposition(pic) &&
+           GetExplorerFocusKind(pic) == ExplorerFocusKind::NotExplorer;
+}
+
+// Asked before the Backspace is claimed. Keys and clicks the service never saw
+// may have come since the commit, and a key claimed in the test phase and then
+// declined is lost in a host that acts on the first answer.
+bool VietnameseIME::CommittedWordStandsBeforeCaret(ITfContext* pic) {
+    ComPtr<EditSession> session;
+    session.Attach(new (std::nothrow) EditSession(
+        this, pic, EditAction::FindCommittedWord));
+    if (!session) return false;
+    HRESULT hr = E_FAIL;
+    const HRESULT hrReq = pic->RequestEditSession(
+        client_id_, session.Get(), TF_ES_SYNC | TF_ES_READ, &hr);
+    return SUCCEEDED(hrReq) && SUCCEEDED(hr) && session->action_succeeded();
+}
+
+// The space is asked for as well: with the caret right after the word, this
+// Backspace takes a letter off, not the space, and reopening would eat it.
+bool VietnameseIME::IsCommittedWordBefore(TfEditCookie ec, ITfRange* caret) {
+    if (!caret || !last_commit_undo_ ||
+        last_commit_undo_->display_text.empty()) {
+        return false;
+    }
+    const std::wstring& word = last_commit_undo_->display_text;
+    const LONG length = static_cast<LONG>(word.length() + 1);
+    ComPtr<ITfRange> before;
+    LONG moved = 0;
+    if (FAILED(caret->Clone(before.GetAddressOf())) || !before ||
+        FAILED(before->ShiftStart(ec, -length, &moved, nullptr)) ||
+        moved != -length) {
+        return false;
+    }
+    std::wstring text(static_cast<size_t>(length), L'\0');
+    ULONG fetched = 0;
+    const HRESULT hr = before->GetText(
+        ec, 0, text.data(), static_cast<ULONG>(length), &fetched);
+    const bool found = SUCCEEDED(hr) &&
+                       fetched == static_cast<ULONG>(length) &&
+                       text.back() == L' ' &&
+                       text.compare(0, word.length(), word) == 0;
+    SecureEraseString(text);
+    return found;
+}
+
 bool VietnameseIME::ExternalReconversionAllowed(ITfContext* pic) {
-    if (!pic || !ExternalReconversionAllowedInHost() ||
-        IsCurrentAppBlocked(pic) || IsTransitoryContext(pic) ||
-        IsNotepadPlusPlusDirectInlineFocused() || IsDirectCommitApp()) {
+    if (!TypesWithOrdinaryComposition(pic)) {
         logger::Log(logger::Level::Info,
                     L"External reconversion declined: this host is not typed "
                     L"with an ordinary composition");
@@ -17330,9 +17418,24 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
                     }
                     ReplayCommittedWord(*last_commit_undo_);
                     HRESULT hrComp = StartComposition(ec, pic, verify_range.Get());
-                    if (SUCCEEDED(hrComp)) {
-                        UpdateCompositionText(ec, pic, verify_range.Get(), engine_.GetDisplayString());
-                    } else {
+                    const HRESULT hrShown = SUCCEEDED(hrComp)
+                        ? UpdateCompositionText(ec, pic, verify_range.Get(), engine_.GetDisplayString())
+                        : hrComp;
+                    if (FAILED(hrShown) && from_backspace) {
+                        // The host would not have the word reopened. Nothing
+                        // in it has changed, and the Backspace is the host's:
+                        // it takes the space off, as without Neokey. The keys
+                        // are not written out here, as they are for Esc.
+                        if (SUCCEEDED(hrComp)) {
+                            EndComposition(ec, /*apply_commit_transforms=*/false);
+                        }
+                        engine_.SecureClear();
+                        is_updating_selection_ = false;
+                        SecureEraseString(matched_text);
+                        ClearLastCommitUndo();
+                        return false;
+                    }
+                    if (FAILED(hrComp)) {
                         verify_range->SetText(ec, 0, last_commit_undo_->raw_keys.c_str(), static_cast<LONG>(last_commit_undo_->raw_keys.length()));
                         verify_range->Collapse(ec, TF_ANCHOR_END);
                         TF_SELECTION restored_selection{};

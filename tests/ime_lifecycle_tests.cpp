@@ -494,6 +494,10 @@ struct TextContext final : Context {
     size_t caret = 0;
     bool transitory = true;
     HRESULT set_selection_result = S_OK;
+    HRESULT set_text_result = S_OK;
+    HRESULT start_composition_result = S_OK;
+    // How much of the text before the caret is selected.
+    size_t selected = 0;
     // The composition open in it, and what each one before it left behind.
     std::optional<std::pair<size_t, size_t>> composed;
     std::vector<std::wstring> left_behind;
@@ -521,6 +525,7 @@ struct TextContext final : Context {
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE SetText(TfEditCookie, DWORD, const WCHAR* value, LONG count) override {
+            if (FAILED(document.set_text_result)) return document.set_text_result;
             document.text.replace(start, end - start, value, static_cast<size_t>(count));
             const bool is_composition = document.composed && document.composed->first == start;
             end = start + static_cast<size_t>(count);
@@ -571,6 +576,8 @@ struct TextContext final : Context {
         TextContext* document = nullptr;
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** output) override { *output = nullptr; return E_NOINTERFACE; }
         HRESULT STDMETHODCALLTYPE StartComposition(TfEditCookie, ITfRange* range, ITfCompositionSink*, ITfComposition** output) override {
+            *output = nullptr;
+            if (FAILED(document->start_composition_result)) return document->start_composition_result;
             const auto* const at = static_cast<TextRange*>(range);
             document->composed.emplace(at->start, at->end);
             *output = &document->composition; document->composition.AddRef();
@@ -592,7 +599,7 @@ struct TextContext final : Context {
     HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG count, TF_SELECTION* selection, ULONG* fetched) override {
         *fetched = count ? 1 : 0;
         if (count) {
-            selection->range = new TextRange(*this, caret, caret);
+            selection->range = new TextRange(*this, caret - selected, caret);
             selection->style = {TF_AE_NONE, FALSE};
         }
         return S_OK;
@@ -2504,6 +2511,167 @@ void TestAutoCapitalLeavesTextAfterCaret() {
     }
 }
 
+// An application that asks OnTestKeyDown first and types a key nobody claims
+// by itself, as WPF does. '_' is Space and '<' Backspace; a
+// letter is its key.
+struct TestFirstBox {
+    TextContext context;
+    ImeOwner ime;
+    TestFirstBox(const wchar_t* host, vn_ime::core::InputMethod method) {
+        fixture::Reset();
+        fixture::process_name = host;
+        fixture::config.input_method = method;
+        context.transitory = false;
+        context.Show(L"|");
+        ime->host_process_name_ = host;
+        ime->engine_.SetInputMethod(method);
+        ime->OnPushContext(&context);
+    }
+    // True when the service took the last of the keys.
+    bool Type(std::wstring_view keys) {
+        BOOL eaten = FALSE;
+        for (const wchar_t key : keys) {
+            const WPARAM vk = key == L'_' ? VK_SPACE : key == L'<' ? VK_BACK
+                : key >= L'a' && key <= L'z' ? key - L'a' + L'A' : key;
+            fixture::tick += 100;
+            eaten = FALSE;
+            ime->OnTestKeyDown(&context, vk, 1, &eaten);
+            if (eaten) ime->OnKeyDown(&context, vk, 1, &eaten);
+            if (!eaten) HostTypes(key);
+        }
+        return eaten != FALSE;
+    }
+    bool ClaimsBackspace() {
+        BOOL eaten = FALSE;
+        fixture::tick += 100;
+        ime->OnTestKeyDown(&context, VK_BACK, 1, &eaten);
+        return eaten != FALSE;
+    }
+    void HostTypes(wchar_t key) {
+        if (key == L'<') {
+            if (context.caret) context.text.erase(--context.caret, 1);
+            return;
+        }
+        context.text.insert(context.caret, 1, key == L'_' ? L' ' : key);
+        ++context.caret;
+    }
+};
+
+// Space typed in the middle of a word and taken back with Backspace. The keys
+// that follow read as if the space had not been there: the application used to
+// take it off by itself, and the next key had only the text to go by.
+void TestBackspaceReopensWordInOrdinaryApps() {
+    using vn_ime::core::InputMethod;
+    struct Case { InputMethod method; const wchar_t* keys; const wchar_t* text; };
+    for (const Case& c : {
+             Case{InputMethod::Telex, L"dduw_<owcj", L"\u0111\u01B0\u1EE3c"},
+             Case{InputMethod::Telex, L"nguwo_<wif", L"ng\u01B0\u1EDDi"},
+             Case{InputMethod::Telex, L"tieeng_<s", L"ti\u1EBFng"},
+             Case{InputMethod::Telex, L"coff_<ee", L"coffee"},
+             Case{InputMethod::Telex, L"test_<s", L"tests"},
+             Case{InputMethod::Telex, L"wi_<ndow", L"window"},
+             Case{InputMethod::VNI, L"ngu7_<o7i2", L"ng\u01B0\u1EDDi"},
+             Case{InputMethod::VNI, L"d9u7o_<75c", L"\u0111\u01B0\u1EE3c"}}) {
+        TestFirstBox box(L"wpfapp.exe", c.method);
+        box.Type(L"xin_");
+        box.Type(c.keys);
+        const bool right = box.context.text == std::wstring(L"xin ") + c.text;
+        Expect(right, "space taken back: the word reads as typed without it");
+        if (!right) std::printf("    (keys %ls)\n", c.keys);
+    }
+    {
+        TestFirstBox box(L"wpfapp.exe", InputMethod::Telex);
+        box.Type(L"tieengs_");
+        Expect(box.Type(L"<") && box.context.composed &&
+                   box.context.text == L"ti\u1EBFng" && box.context.caret == 5,
+               "space taken back: the word is open again, the space gone");
+        box.Type(L"<<<<<<<");
+        Expect(box.context.text.empty() && !box.ime->HasActiveComposition(),
+               "space taken back: Backspace held down takes the whole word off");
+    }
+
+    // What is before the caret is not the word and its space: the Backspace is
+    // the application's, and is not claimed first and declined after.
+    const auto left_to_app = [](const wchar_t* shown, size_t selected, const char* what) {
+        TestFirstBox box(L"wpfapp.exe", vn_ime::core::InputMethod::Telex);
+        box.Type(L"tieengs_");
+        box.context.Show(shown);
+        box.context.selected = selected;
+        Expect(box.ime->last_commit_undo_ && !box.ClaimsBackspace(), what);
+    };
+    left_to_app(L"ti\u1EBFng|", 0, "space taken back: not with the caret right after the word");
+    left_to_app(L"ti\u1EBFng  |", 0, "space taken back: not after a second space");
+    left_to_app(L"ti\u1EBFng.|", 0, "space taken back: not after a full stop");
+    left_to_app(L"ti\u1EC1n |", 0, "space taken back: not after another word");
+    left_to_app(L"g |", 0, "space taken back: not where less text stands");
+    left_to_app(L"|ti\u1EBFng ", 0, "space taken back: not from before the word");
+    left_to_app(L"ti\u1EBFng abc|", 3, "space taken back: not over a selection");
+    {
+        // The application took the space off, and the next one takes a letter.
+        TestFirstBox box(L"wpfapp.exe", InputMethod::Telex);
+        box.Type(L"tieengs__<");
+        Expect(box.context.text == L"ti\u1EBFng ",
+               "space taken back: the second of two spaces is the application's");
+        box.Type(L"<<");
+        Expect(box.context.text == L"ti\u1EBFn",
+               "space taken back: no Backspace is lost after it");
+    }
+    {
+        TestFirstBox box(L"wpfapp.exe", InputMethod::Telex);
+        box.Type(L"tieengs_");
+        fixture::held_key = VK_SHIFT;
+        Expect(!box.ClaimsBackspace(), "space taken back: not with Shift held");
+        fixture::held_key = 0;
+        box.context.refuse_sync = true;
+        Expect(!box.ClaimsBackspace(), "space taken back: not when the text cannot be read");
+        box.context.refuse_sync = false;
+        Expect(box.ClaimsBackspace(), "space taken back: the fixture's Backspace is claimed");
+        box.ime->last_commit_undo_->transform_kind =
+            vn_ime::CommitUndoEntry::TransformKind::SpellerCorrection;
+        fixture::config.enable_smart_undo = false;
+        box.ime->enable_smart_undo_ = false;
+        Expect(!box.ClaimsBackspace(),
+               "space taken back: a corrected word stays corrected with Smart Undo off");
+        box.ime->last_commit_undo_->transform_kind =
+            vn_ime::CommitUndoEntry::TransformKind::None;
+        fixture::tick += 10000;
+        Expect(!box.ClaimsBackspace(), "space taken back: not after ten seconds");
+    }
+
+    // The application refuses the reopened word: it takes the space off itself,
+    // and the word stays as it reads - not as its keys.
+    for (const bool start : {true, false}) {
+        TestFirstBox box(L"wpfapp.exe", InputMethod::Telex);
+        box.Type(L"tieengs_");
+        (start ? box.context.start_composition_result : box.context.set_text_result) = E_FAIL;
+        Expect(!box.Type(L"<") && box.context.text == L"ti\u1EBFng" &&
+                   !box.context.composed && !box.ime->HasActiveComposition() &&
+                   box.ime->engine_.GetRawString().empty(),
+               start ? "space taken back: a refused composition leaves the word"
+                     : "space taken back: a refused rewrite leaves the word");
+    }
+
+    // Where it is not done: Word and Excel go their own ways, and Explorer and
+    // Firefox are left as they were.
+    for (const wchar_t* name : {L"winword.exe", L"excel.exe", L"explorer.exe",
+                                L"firefox.exe", L"coreldrw.exe"}) {
+        TestFirstBox box(L"wpfapp.exe", InputMethod::Telex);
+        box.Type(L"tieengs_");
+        fixture::process_name = name;
+        box.ime->host_process_name_ = name;
+        const bool claimed = box.ClaimsBackspace();
+        Expect(!claimed, "space taken back: left to an application of another kind");
+        if (claimed) std::printf("    (in %ls)\n", name);
+    }
+    {
+        TestFirstBox box(L"wpfapp.exe", InputMethod::Telex);
+        box.Type(L"tieengs_");
+        box.context.transitory = true;
+        Expect(!box.ClaimsBackspace(),
+               "space taken back: left to an application with a transitory store");
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -2548,6 +2716,7 @@ int main() {
     TestWordThePageEmptiedAway();
     TestLongEditGoesOutInParts();
     TestAutoCapitalLeavesTextAfterCaret();
+    TestBackspaceReopensWordInOrdinaryApps();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);
