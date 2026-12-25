@@ -782,7 +782,9 @@ EditDispatchOutcome DispatchSyntheticEdit(
     // across several SendInput calls, so the atomicity a selection buys is gone
     // either way, and no inline word reaches this size in practice.
     if ((backspace_count + chars.size()) * 2 + 2 > kMaxSyntheticEditInputs) {
-        const size_t chunk = kMaxSyntheticEditInputs / 2;
+        // What the test above lets through. A chunk any larger came straight
+        // back here, over and over, until the stack ran out.
+        constexpr size_t chunk = (kMaxSyntheticEditInputs - 2) / 2;
         bool all_sent = true;
         bool any_sent = false;
         const auto note = [&all_sent, &any_sent](EditDispatchOutcome outcome) {

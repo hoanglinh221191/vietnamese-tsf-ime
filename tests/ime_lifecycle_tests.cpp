@@ -2080,6 +2080,45 @@ void TestWordThePageEmptiedAway() {
     }
 }
 
+// An edit too long for one SendInput call goes out in several. One of 128
+// characters or more, or as many Backspaces, called itself until the stack ran
+// out, in the application being typed into: a long expansion in AnyDesk.
+void TestLongEditGoesOutInParts() {
+    struct Edit { size_t backspaces; size_t chars; };
+    for (const Edit& edit : {Edit{5, 100}, Edit{0, 127}, Edit{0, 128}, Edit{5, 125},
+                             Edit{128, 0}, Edit{3, 1000}, Edit{300, 300}}) {
+        fixture::Reset();
+        std::vector<INPUT> sent;
+        fixture::delivered_input = &sent;
+        std::wstring text;
+        for (size_t i = 0; i < edit.chars; ++i) {
+            text.push_back(static_cast<wchar_t>(L'a' + i % 26));
+        }
+        vn_ime::fake_backspace::EditDelivery delivered;
+        const auto outcome = vn_ime::fake_backspace::DispatchSyntheticEdit(
+            edit.backspaces, text, nullptr, false, false, &delivered);
+        size_t backspaces = 0;
+        std::wstring typed;
+        bool in_order = true;
+        for (const INPUT& input : sent) {
+            if ((input.ki.dwFlags & KEYEVENTF_KEYUP) != 0) continue;
+            if ((input.ki.dwFlags & KEYEVENTF_UNICODE) != 0) {
+                typed.push_back(static_cast<wchar_t>(input.ki.wScan));
+            } else {
+                in_order = in_order && input.ki.wVk == VK_BACK && typed.empty();
+                ++backspaces;
+            }
+        }
+        Expect(outcome == vn_ime::fake_backspace::EditDispatchOutcome::Complete &&
+                   in_order && backspaces == edit.backspaces && typed == text &&
+                   sent.size() == (edit.backspaces + edit.chars) * 2 &&
+                   delivered.backspaces == edit.backspaces &&
+                   delivered.chars == edit.chars,
+               "a long edit goes out whole, Backspaces first");
+        fixture::delivered_input = nullptr;
+    }
+}
+
 int main() {
     TestScopeFixture();
     TestPoppedRestrictiveScope();
@@ -2113,6 +2152,7 @@ int main() {
     TestSuggestionBeforeCaretIsLeftAlone();
     TestRewriteSurvivesLostMarker();
     TestWordThePageEmptiedAway();
+    TestLongEditGoesOutInParts();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);
