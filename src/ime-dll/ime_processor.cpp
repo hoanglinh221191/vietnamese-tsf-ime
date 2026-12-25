@@ -2073,7 +2073,7 @@ bool IsReconvertableWord(std::wstring_view word, core::InputMethod method) {
 
 class ReconversionCandidateString final : public ITfCandidateString {
 public:
-    explicit ReconversionCandidateString(std::wstring text) : text_(std::move(text)) {
+    explicit ReconversionCandidateString(const std::wstring& text) : text_(text) {
         ClassFactory::IncrementActiveObjects();
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -2113,8 +2113,8 @@ private:
 
 class ReconversionCandidateEnumerator final : public IEnumTfCandidates {
 public:
-    ReconversionCandidateEnumerator(std::wstring text, bool returned = false)
-        : text_(std::move(text)), returned_(returned) {
+    ReconversionCandidateEnumerator(const std::wstring& text, bool returned = false)
+        : text_(text), returned_(returned) {
         ClassFactory::IncrementActiveObjects();
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -2170,7 +2170,7 @@ private:
 
 class ReconversionCandidateList final : public ITfCandidateList {
 public:
-    explicit ReconversionCandidateList(std::wstring text) : text_(std::move(text)) {
+    explicit ReconversionCandidateList(const std::wstring& text) : text_(text) {
         ClassFactory::IncrementActiveObjects();
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -14844,6 +14844,7 @@ std::optional<DynamicShorthandResult> VietnameseIME::LookUpShorthand(
 
     // Normalize shortcut to lower case for map lookup
     std::wstring lower_shortcut;
+    const core::TextsZeroedOnExit erased_shortcut(lower_shortcut);
     lower_shortcut.reserve(shortcut.length());
     for (wchar_t c : shortcut) {
         lower_shortcut.push_back(core::rules::ToLower(c));
@@ -16798,7 +16799,9 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
                 last_commit_undo_->raw_keys.length());
 
             if (fallback_accepted) {
-                matched_text = last_commit_undo_->display_text;
+                SecureEraseString(matched_text);
+                matched_text.reserve(display_length + 1);
+                matched_text.assign(last_commit_undo_->display_text);
                 matched_text.push_back(L' ');
                 match_found = true;
                 has_trailing_space = true;
@@ -17240,7 +17243,9 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
                         }
                         NativeResumePlan as_typed_plan;
                         as_typed_plan.backspaces = matched_text.length();
-                        as_typed_plan.literal = last_commit_undo_->raw_keys;
+                        as_typed_plan.literal.reserve(
+                            last_commit_undo_->raw_keys.length() + 1);
+                        as_typed_plan.literal.assign(last_commit_undo_->raw_keys);
                         if (has_trailing_space) {
                             as_typed_plan.literal.push_back(L' ');
                         }
@@ -17263,10 +17268,9 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
                         // as Esc does, replays the keys through the engine
                         // and shows ì again with the space gone, which read
                         // as a plain Backspace.
-                        std::wstring restored(last_commit_undo_->raw_keys);
-                        if (has_trailing_space) {
-                            restored.push_back(L' ');
-                        }
+                        std::wstring restored = has_trailing_space
+                            ? WithLastChar(last_commit_undo_->raw_keys, L' ')
+                            : last_commit_undo_->raw_keys;
                         const HRESULT hrText = verify_range->SetText(
                             ec, 0, restored.c_str(),
                             static_cast<LONG>(restored.length()));
@@ -17472,8 +17476,13 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     return true;
                 }
 
+                std::wstring keys = has_trailing_space
+                    ? WithLastChar(last_commit_undo_->raw_keys, L' ')
+                    : last_commit_undo_->raw_keys;
+                const core::TextsZeroedOnExit erased_keys(keys);
                 std::string raw_utf8;
-                if (!ConvertWideToUtf8(last_commit_undo_->raw_keys, raw_utf8) || raw_utf8.empty()) {
+                if (last_commit_undo_->raw_keys.empty() ||
+                    !ConvertWideToUtf8(keys, raw_utf8) || raw_utf8.empty()) {
                     SecureEraseVector(current_bytes);
                     SecureEraseStringUtf8(display_utf8);
                     SecureEraseStringUtf8(current_text);
@@ -17482,9 +17491,6 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     return false;
                 }
 
-                if (has_trailing_space) {
-                    raw_utf8.push_back(' ');
-                }
                 ::SendMessageW(hwnd, SCI_SETSEL, start_pos, caret);
                 logger::LogFormat(logger::Level::Info, L"TryRestoreLastCommittedRawDirectInline (Scintilla) match: replacing with raw (len: %zu)", raw_utf8.length());
                 ::SendMessageW(hwnd, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(raw_utf8.c_str()));
@@ -17575,10 +17581,9 @@ bool VietnameseIME::TryRestoreLastCommittedRawDirectInline(HWND hwnd, bool resum
                     return false;
                 }
 
-                std::wstring replacement = last_commit_undo_->raw_keys;
-                if (has_trailing_space) {
-                    replacement.push_back(L' ');
-                }
+                std::wstring replacement = has_trailing_space
+                    ? WithLastChar(last_commit_undo_->raw_keys, L' ')
+                    : last_commit_undo_->raw_keys;
                 ::SendMessageW(hwnd, EM_SETSEL, verified_span->start, verified_span->end);
                 logger::LogFormat(logger::Level::Info, L"TryRestoreLastCommittedRawDirectInline (Edit) match: replacing with raw (len: %zu)", replacement.length());
                 ::SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
@@ -17923,10 +17928,9 @@ bool VietnameseIME::RestoreEnglishForHotkey(ITfContext* pic) {
             committed_hwnd != nullptr &&
             committed_hwnd == GetBestFocusWindow() &&
             !committed_display.empty() && !committed_keys.empty()) {
-            std::wstring retyped(committed_keys);
-            if (committed_with_space) {
-                retyped.push_back(L' ');
-            }
+            std::wstring retyped = committed_with_space
+                ? WithLastChar(committed_keys, L' ')
+                : committed_keys;
             logger::LogFormat(
                 logger::Level::Info,
                 L"Alt+Backspace: host unreadable, retyping: backspaces=%zu, text_len=%zu",

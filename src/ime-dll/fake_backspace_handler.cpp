@@ -1,6 +1,7 @@
 #include "fake_backspace_handler.hpp"
 #include "browser_interaction.hpp"
 #include "logger.hpp"
+#include "secure_text.hpp"
 #include <algorithm>
 
 namespace vn_ime::fake_backspace {
@@ -889,6 +890,10 @@ struct PlannedEdit {
     size_t backspaces = 0;
     std::wstring new_chars;
     bool valid = false;
+    PlannedEdit() = default;
+    PlannedEdit(const PlannedEdit&) = default;
+    PlannedEdit& operator=(const PlannedEdit&) = default;
+    ~PlannedEdit() { SecureClearString(new_chars); }
 };
 
 PlannedEdit PlanFakeBackspaceEdit(
@@ -901,13 +906,15 @@ PlannedEdit PlanFakeBackspaceEdit(
     }
     core::Engine probe = engine;  // two short strings; cheap enough per key
     std::wstring old_display = probe.GetDisplayString();
+    std::wstring display;
+    const core::TextsZeroedOnExit erased_copies(old_display, display);
     const bool can_replace_previous = direct_inline_length > 0;
     if (!can_replace_previous) {
         probe.Clear();
-        old_display.clear();
+        SecureClearString(old_display);
     }
     probe.ProcessKey(ch);
-    const std::wstring display = probe.GetDisplayString();
+    display = probe.GetDisplayString();
     if (display.empty()) {
         return plan;
     }

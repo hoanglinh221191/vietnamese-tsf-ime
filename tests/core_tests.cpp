@@ -14343,6 +14343,37 @@ void test_append_only_reconversion() {
 
 // Review of 27/11 (L1, L3, L4): a final consonant after a closed rhyme, a stop
 // final under huyền, hỏi or ngã, the third o of xoong, and khoẻ spelled twice.
+// Copies of the engine are made and dropped on every key in some hosts, each
+// with the word in it. The memory of one that has gone holds no key of it.
+void test_engine_leaves_no_keys_behind() {
+    std::cout << "\nRunning test_engine_leaves_no_keys_behind..." << std::endl;
+    alignas(Engine) static unsigned char memory[sizeof(Engine)];
+    // Short enough to be stored inside the object itself.
+    const std::wstring_view keys = L"zqxjk";
+    // Without the first: a string that goes puts a zero there and no further.
+    const std::wstring_view rest = keys.substr(1);
+    const auto holds_keys = [&] {
+        const volatile unsigned char* const bytes = memory;
+        const size_t size = rest.size() * sizeof(wchar_t);
+        const auto* const wanted =
+            reinterpret_cast<const unsigned char*>(rest.data());
+        for (size_t at = 0; at + size <= sizeof(memory); ++at) {
+            size_t same = 0;
+            while (same < size && bytes[at + same] == wanted[same]) ++same;
+            if (same == size) return true;
+        }
+        return false;
+    };
+    Engine typed(InputMethod::Telex);
+    type_string(typed, std::wstring(keys));
+    Engine* const copy = new (memory) Engine(typed);
+    assert_true(copy->GetRawString() == keys && holds_keys(),
+                "a copy of the engine holds the keys typed");
+    copy->~Engine();
+    assert_true(!holds_keys(), "and none of them is left when it goes");
+    assert_true(typed.GetRawString() == keys, "the engine it was copied from keeps them");
+}
+
 void test_closed_rhymes_oo_and_khoe() {
     std::cout << "\nRunning test_closed_rhymes_oo_and_khoe..." << std::endl;
 
@@ -15130,6 +15161,7 @@ int main() {
     test_free_typing_tone_key_or_onset();
     test_letter_tables_and_long_runs();
     test_commit_tone_style_and_underscore();
+    test_engine_leaves_no_keys_behind();
     vn_ime::tests::RunAutomaticProfileRestoreTests(assert_true);
     vn_ime::tests::RunTrayConfigCacheTests(assert_true);
 

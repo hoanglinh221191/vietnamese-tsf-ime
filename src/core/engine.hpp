@@ -95,6 +95,12 @@ bool ShouldContinueSmartContextToken(
 class Engine {
 public:
     explicit Engine(InputMethod method = InputMethod::Telex);
+    // Copies are made to try a key before it is typed, on every key in some
+    // hosts, and each holds the word: none is let go of with it still inside.
+    // No moves, which would leave a short word behind in the engine moved from.
+    ~Engine() { SecureClear(); }
+    Engine(const Engine&) = default;
+    Engine& operator=(const Engine&) = default;
 
     // Process a new character. Returns true if the key is part of the composition.
     bool ProcessKey(wchar_t ch);
