@@ -2317,6 +2317,8 @@ public:
         queued_commit_.pre_speller =
             ime_->engine_.GetPreCorrectionDisplayString();
         queued_commit_.display = ime_->engine_.GetDisplayString();
+        queued_commit_.keeps_typed_spelling =
+            ime_->engine_.KeepsTypedSpelling();
     }
 
     virtual ~EditSession() noexcept {
@@ -3855,10 +3857,15 @@ public:
                         HRESULT hrSelection = SUCCEEDED(hrUpdate)
                             ? RestoreReconversionSelection(ec, pic_, target.range.Get(), restore_span, display.length())
                             : hrUpdate;
-                        if (SUCCEEDED(hrComp) && FAILED(hrUpdate) && ime_->HasActiveComposition()) {
-                            ime_->EndComposition(ec);
+                        // Told that it failed, the caller has no word to end.
+                        // The text is what it was, and stays that.
+                        if (SUCCEEDED(hrComp) && FAILED(hrSelection) && ime_->HasActiveComposition()) {
+                            ime_->EndComposition(ec, /*apply_commit_transforms=*/false);
                         }
                         is_convertible_ = SUCCEEDED(hrComp) && SUCCEEDED(hrUpdate) && SUCCEEDED(hrSelection);
+                        if (!is_convertible_) {
+                            ime_->GetEngine().Clear();
+                        }
                     } else {
                         ime_->GetEngine().Clear();
                     }
@@ -4235,6 +4242,17 @@ STDMETHODIMP VietnameseIME::Deactivate() {
         registry_watch_event_ = nullptr;
     }
     
+    // The word being composed stays in the document as it reads, and its
+    // composition is ended rather than let go of open.
+    if (active_composition_) {
+        ComPtr<ITfRange> word;
+        ComPtr<ITfContext> owner;
+        if (SUCCEEDED(active_composition_->GetRange(word.GetAddressOf())) && word &&
+            SUCCEEDED(word->GetContext(owner.GetAddressOf())) && owner) {
+            (void)FinishCompositionAsShown(owner.Get());
+        }
+    }
+
     if (mouse_cookie_ != 0 && active_composition_) {
         ComPtr<ITfRange> comp_range;
         if (SUCCEEDED(active_composition_->GetRange(comp_range.GetAddressOf())) && comp_range) {
@@ -6656,8 +6674,10 @@ void VietnameseIME::NoteLastKeyInDocument(
         key.kind = LastKeyInText::Other;
     } else if (deletes) {
         key.kind = LastKeyInText::EditedBack;
-        if (const auto before = MeasureTextBeforeCaret(pic)) {
-            key.chars_before_caret = before->chars;
+        if (IsTransitoryContext(pic) && !IsFakeBackspaceApp()) {
+            if (const auto before = MeasureTextBeforeCaret(pic)) {
+                key.chars_before_caret = before->chars;
+            }
         }
     } else if (IsCaretNavigationKey(wParam) ||
                (wParam == VK_TAB && !HasTextShortcutModifier()) ||
@@ -8865,7 +8885,9 @@ bool VietnameseIME::EnsureInputScopeForReconversion(ITfContext* pic) {
     } else if (!IsInputScopeContextCurrent(pic)) {
         return false;
     }
-    return EnsureInputScopeCheckedForTextKey(pic) && !IsSecureInputContext();
+    // A field that takes its keys as typed gives none of its text back either.
+    return EnsureInputScopeCheckedForTextKey(pic) && !IsSecureInputContext() &&
+           !is_plain_keys_field_;
 }
 
 bool VietnameseIME::EnsureInputScopeCheckedForTextKey(
@@ -13802,6 +13824,7 @@ VietnameseIME::ApplyCompositionCommitTransforms(
                 std::wstring raw = engine_.GetRawString();
                 std::wstring pre_speller =
                     engine_.GetPreCorrectionDisplayString();
+                bool keeps_typed_spelling = engine_.KeepsTypedSpelling();
                 // A queued commit whose engine was cleared before it ran: the
                 // word is judged from what the engine held when it was queued,
                 // as long as that is still the word in the document.
@@ -13809,6 +13832,7 @@ VietnameseIME::ApplyCompositionCommitTransforms(
                     queued->display == commit_text) {
                     raw.assign(queued->raw);
                     pre_speller.assign(queued->pre_speller);
+                    keeps_typed_spelling = queued->keeps_typed_spelling;
                 }
                 std::wstring previous_token;
                 const bool commit_is_readable =
@@ -13842,7 +13866,7 @@ VietnameseIME::ApplyCompositionCommitTransforms(
                             !IsTelegramProcess(),
                         pre_speller,
                         engine_.GetNewStyleTonePlacement(),
-                        engine_.KeepsTypedSpelling(),
+                        keeps_typed_spelling,
                         engine_.GetEnglishProtectionLevel(),
                         engine_.GetSmartContextProtection(),
                         engine_.GetUnderscoreAsSeparator(),
@@ -17301,6 +17325,8 @@ bool VietnameseIME::TryRestoreLastCommittedRaw(
                         restored_selection.style.ase = TF_AE_NONE;
                         restored_selection.style.fInterimChar = FALSE;
                         pic->SetSelection(ec, 1, &restored_selection);
+                        // The keys are plain text now, and no word is open.
+                        engine_.SecureClear();
                     }
                     is_updating_selection_ = false;
                     SecureEraseString(matched_text);
@@ -17594,10 +17620,12 @@ bool VietnameseIME::TryProcessDirectCommitEsc(ITfContext* pic) {
                         return EnqueuePacedSyntheticEdit(backspaces, chars);
                     },
                     [this](WORD vk) { return EnqueuePacedNativeKey(vk); });
-                if (!armer.OnBeforeSyntheticEdit(edit.backspaces, edit.text)) {
-                    vn_ime::fake_backspace::SendSyntheticEditBatch(
+                if (!armer.OnBeforeSyntheticEdit(edit.backspaces, edit.text) &&
+                    vn_ime::fake_backspace::DispatchSyntheticEdit(
                         edit.backspaces, edit.text, target, direct_post,
-                        ShouldReplaceBySelection());
+                        ShouldReplaceBySelection()) ==
+                        vn_ime::fake_backspace::EditDispatchOutcome::NothingSent) {
+                    armer.OnSyntheticEditNotSent(edit.backspaces, edit.text);
                 }
             }
             SecureEraseString(edit.text);
@@ -17608,9 +17636,17 @@ bool VietnameseIME::TryProcessDirectCommitEsc(ITfContext* pic) {
             ComPtr<EditSession> session;
             session.Attach(new (std::nothrow) EditSession(this, pic, EditAction::DirectRevertRaw, raw_keys));
             if (session) {
-                HRESULT hr = 0;
-                HRESULT hrReq = pic->RequestEditSession(client_id_, session.Get(), TF_ES_SYNC | TF_ES_READWRITE, &hr);
-                logger::LogFormat(logger::Level::Info, L"RequestEditSession (DirectRevertRaw) returned hrReq = 0x%08X, hr = 0x%08X", hrReq, hr);
+                // Word refuses an edit at once now and then; the keys typed
+                // into it are queued then, and so is this.
+                const EditSessionDispatchResult dispatch =
+                    RequestEditSessionWithWordAsyncFallback(
+                        pic, client_id_, session.Get(),
+                        TF_ES_SYNC | TF_ES_READWRITE, true);
+                logger::LogFormat(
+                    logger::Level::Info,
+                    L"RequestEditSession (DirectRevertRaw): sync_req=0x%08X, sync_hr=0x%08X, async_retry=%d, deferred=%d",
+                    dispatch.sync_request_hr, dispatch.sync_session_hr,
+                    dispatch.retried_async ? 1 : 0, dispatch.deferred ? 1 : 0);
             }
         } else {
             ResetDirectInlineState();

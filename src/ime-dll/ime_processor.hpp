@@ -945,6 +945,7 @@ private:
         std::wstring raw;
         std::wstring pre_speller;
         std::wstring display;
+        bool keeps_typed_spelling = false;
         QueuedCommitInput() = default;
         QueuedCommitInput(const QueuedCommitInput&) = delete;
         QueuedCommitInput& operator=(const QueuedCommitInput&) = delete;

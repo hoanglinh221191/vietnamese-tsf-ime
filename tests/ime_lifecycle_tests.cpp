@@ -434,6 +434,7 @@ struct Context : ITfContext {
     Range range;
     bool refuse_sync = false;
     bool refuse_async = false;
+    HRESULT refusal = TF_E_LOCKED;
     bool fail_property = false;
     HRESULT property_result = S_OK;
     bool defer_sync = false;
@@ -449,7 +450,7 @@ struct Context : ITfContext {
     HRESULT STDMETHODCALLTYPE RequestEditSession(TfClientId, ITfEditSession* session, DWORD flags, HRESULT* result) override {
         ++reads;
         if (((flags & TF_ES_SYNC) && refuse_sync) || (!(flags & TF_ES_SYNC) && refuse_async)) {
-            *result = TF_E_LOCKED; return S_OK;
+            *result = refusal; return S_OK;
         }
         if (!(flags & TF_ES_SYNC) || defer_sync) {
             queued.emplace_back(session); *result = TF_S_ASYNC; return S_OK;
@@ -492,6 +493,7 @@ struct TextContext final : Context {
     std::wstring text;
     size_t caret = 0;
     bool transitory = true;
+    HRESULT set_selection_result = S_OK;
     // The composition open in it, and what each one before it left behind.
     std::optional<std::pair<size_t, size_t>> composed;
     std::vector<std::wstring> left_behind;
@@ -584,6 +586,7 @@ struct TextContext final : Context {
         *output = static_cast<ITfContextComposition*>(&compositions); compositions.AddRef(); return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetSelection(TfEditCookie, ULONG, const TF_SELECTION* selection) override {
+        if (FAILED(set_selection_result)) return set_selection_result;
         caret = static_cast<TextRange*>(selection->range)->end; return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetSelection(TfEditCookie, ULONG, ULONG count, TF_SELECTION* selection, ULONG* fetched) override {
@@ -1451,6 +1454,59 @@ void TestKeysWithoutContextPassThrough() {
     ime->active_composition_.Reset();
 }
 
+// A box in a Chromium page, typed into through OnKeyDown. The document is
+// Chromium's text store, which keeps the word it was handed whatever becomes
+// of the page; fixture::page is what the renderer last reported.
+struct ComposedBox {
+    TextContext context;
+    ImeOwner ime;
+    explicit ComposedBox(std::wstring_view shown,
+                         const wchar_t* window = L"Chrome_WidgetWin_1") {
+        fixture::Reset();
+        fixture::process_name = L"chatgpt.exe";
+        fixture::window_class = window;
+        fixture::config.input_method = vn_ime::core::InputMethod::VNI;
+        ime->host_process_name_ = L"chatgpt.exe";
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+        ime->OnPushContext(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
+                   !ime->IsSecureInputContext(),
+               "emptied box: the fixture is an ordinary field");
+        context.Show(shown);
+        PageCatchesUp();
+    }
+    void PageCatchesUp() {
+        fixture::page = context.composed
+            ? fixture::Page{context.text, context.composed->first,
+                            context.composed->second - context.composed->first}
+            : fixture::Page{context.text, context.caret, 0};
+    }
+    void PageShows(std::wstring_view value) {
+        const size_t at = value.find(L'|');
+        std::wstring text(value);
+        text.erase(at, 1);
+        fixture::page = fixture::Page{std::move(text), at, 0};
+    }
+    // True when the service took the key; the host types it otherwise.
+    bool Press(WPARAM key) {
+        BOOL eaten = FALSE;
+        fixture::tick += 100;
+        ime->OnKeyDown(&context, key, 1, &eaten);
+        if (!eaten && (key == VK_SPACE || (key >= L'0' && key <= L'9'))) {
+            context.text.insert(context.caret, 1, static_cast<wchar_t>(key));
+            ++context.caret;
+        }
+        return eaten != FALSE;
+    }
+    void Type(const wchar_t* keys, bool page_follows = true) {
+        for (; *keys; ++keys) {
+            Press(static_cast<WPARAM>(*keys));
+            if (page_follows) PageCatchesUp();
+        }
+    }
+    std::wstring Shown() const { return ime->engine_.GetDisplayString(); }
+};
+
 // The host refused the commit's lock and the session was queued. What the
 // engine held is kept with it, so a focus change that clears the engine
 // before it runs does not leave the word judged as having no keys.
@@ -1476,6 +1532,189 @@ void TestQueuedCommitKeepsKeys() {
     context.RunQueued();
     Expect(!ime->HasActiveComposition(),
            "queued commit: the queued session still ends the composition");
+}
+
+// "oww" is ow with the horn taken back, and stays ow at Space. Queued, with the
+// engine cleared before it ran, the word was taken for a slip and became
+// "\u1EDB".
+void TestQueuedCommitKeepsSpelling() {
+    for (const bool cleared : {false, true}) {
+        fixture::Reset();
+        fixture::process_name = L"notepad.exe";
+        fixture::config.input_method = vn_ime::core::InputMethod::Telex;
+        TextContext context;
+        context.transitory = false;
+        context.Show(L"|");
+        ImeOwner ime;
+        ime->host_process_name_ = L"notepad.exe";
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::Telex);
+        ime->OnPushContext(&context);
+        for (const WPARAM key : {'O', 'W', 'W'}) {
+            BOOL eaten = FALSE;
+            fixture::tick += 100;
+            ime->OnKeyDown(&context, key, 1, &eaten);
+        }
+        Expect(context.composed && context.text == L"ow" &&
+                   ime->engine_.KeepsTypedSpelling(),
+               "queued commit: the fixture shows ow, kept as spelled");
+        context.refuse_sync = true;
+        Expect(ime->CommitCompositionSync(&context, 0, L' ') &&
+                   context.queued.size() == 1,
+               "queued commit: the commit of ow is queued");
+        if (cleared) ime->engine_.SecureClear();
+        context.refuse_sync = false;
+        context.RunQueued();
+        Expect(!context.composed && context.text == L"ow",
+               cleared ? "queued commit: ow stays ow with the engine cleared"
+                       : "queued commit: ow stays ow");
+    }
+}
+
+// Switched off in the middle of a word, the service ends its composition: the
+// word stays as it reads, and no composition is left open behind it.
+void TestDeactivateEndsComposition() {
+    for (const bool refused : {false, true}) {
+        ComposedBox box(L"xin |", L"LifecycleTestControl");
+        fixture::page.reset();
+        box.context.transitory = false;
+        ThreadManager manager;
+        box.ime->ActivateEx(&manager, 1, 0);
+        box.Type(L"A1", false);
+        Expect(box.context.composed && box.context.text == L"xin \u00E1",
+               "deactivate: the fixture has a word being composed");
+        box.context.refuse_sync = refused;
+        box.ime->Deactivate();
+        Expect(!box.ime->HasActiveComposition() &&
+                   box.context.text == L"xin \u00E1",
+               "deactivate: the word stays as it reads");
+        if (refused) {
+            // Nothing more can be done from here, and nothing goes wrong.
+            box.context.RunQueued();
+            Expect(box.context.text == L"xin \u00E1",
+                   "deactivate: a refused end leaves the text alone");
+        } else {
+            Expect(!box.context.composed &&
+                       box.context.left_behind ==
+                           std::vector<std::wstring>{L"\u00E1"},
+                   "deactivate: its composition is ended");
+        }
+    }
+}
+
+// An application asks for a word to be reopened, and the caret cannot be put
+// back in it: it is told so, and no composition is left open behind.
+void TestReconvertWithoutSelection() {
+    for (const bool refused : {false, true}) {
+        fixture::Reset();
+        fixture::process_name = L"notepad.exe";
+        TextContext context;
+        context.transitory = false;
+        context.Show(L"ti\u1EBFng|");
+        Document focused(context);
+        ThreadManager manager;
+        manager.focused_document = &focused;
+        ImeOwner ime;
+        ime->host_process_name_ = L"notepad.exe";
+        ime->thread_mgr_ = vn_ime::ComPtr<ITfThreadMgr>(&manager);
+        ime->OnPushContext(&context);
+        context.set_selection_result = refused ? E_FAIL : S_OK;
+        vn_ime::ComPtr<ITfRange> word;
+        word.Attach(new TextContext::TextRange(context, 0, 5));
+        const HRESULT hr = ime->Reconvert(word.Get());
+        Expect(context.text == L"ti\u1EBFng", "reconvert: the word reads as it did");
+        if (refused) {
+            Expect(FAILED(hr) && !ime->HasActiveComposition() &&
+                       !context.composed && ime->engine_.GetRawString().empty(),
+                   "reconvert: a failed one leaves no word open");
+        } else {
+            Expect(SUCCEEDED(hr) && ime->HasActiveComposition() &&
+                       context.composed.has_value(),
+                   "reconvert: the word is reopened");
+        }
+        ime->thread_mgr_.Reset();
+    }
+}
+
+// A field that takes its keys as typed is left alone by a request from outside
+// as well.
+void TestReconversionInPlainKeysField() {
+    for (const InputScope scope : {IS_DEFAULT, IS_NUMBER}) {
+        fixture::Reset();
+        Context field(scope);
+        ImeOwner ime;
+        ime->OnPushContext(&field);
+        Expect(ime->EnsureInputScopeForReconversion(&field) == (scope == IS_DEFAULT),
+               "reconversion: declined in a field for numbers only");
+    }
+}
+
+// How much text there is before the caret matters in a transitory store only,
+// and nothing is read from any other for a Backspace.
+void TestBackspaceReadsOnlyTransitoryText() {
+    for (const bool transitory : {false, true}) {
+        ComposedBox box(L"xin |");
+        box.context.transitory = transitory;
+        const unsigned before = box.context.reads;
+        box.ime->NoteLastKeyInDocument(&box.context, VK_BACK, 0, false);
+        Expect((box.context.reads != before) == transitory,
+               "Backspace: the text before the caret is read where it is used");
+    }
+}
+
+// Esc on a word typed with injected keys, and Windows takes none of them. The
+// guard waiting for them to come back would take the user's next keys.
+void TestEscRefusedLeavesNoGuard() {
+    fixture::Reset();
+    fixture::process_name = L"anydesk.exe";
+    Context field;
+    ImeOwner ime;
+    ime->host_process_name_ = L"anydesk.exe";
+    ime->OnPushContext(&field);
+    ime->input_scope_check_pending_ = false;
+    Expect(ime->IsFakeBackspaceApp(), "Esc: the fixture is typed with injected keys");
+    const auto word = [&] {
+        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::Telex);
+        for (const wchar_t key : {L'a', L's'}) ime->engine_.ProcessKey(key);
+        ime->direct_inline_display_length_ = 1;
+    };
+    std::vector<INPUT> sent;
+    fixture::delivered_input = &sent;
+    word();
+    (void)ime->TryProcessDirectCommitEsc(&field);
+    Expect(!sent.empty() && ime->synthetic_edit_echo_.IsPending(fixture::tick),
+           "Esc: keys that went out are waited for");
+    ime->synthetic_edit_echo_.Clear();
+    fixture::delivered_input = nullptr;
+    const auto requests = fixture::total_input_or_message_requests;
+    word();
+    (void)ime->TryProcessDirectCommitEsc(&field);
+    Expect(fixture::total_input_or_message_requests != requests &&
+               !ime->synthetic_edit_echo_.IsPending(fixture::tick),
+           "Esc: keys that never went are not");
+    fixture::total_input_or_message_requests = requests;
+}
+
+// Word now and then allows no edit at once. Typed keys are queued then; Esc was
+// dropped, and the word stayed as it was with its marks.
+void TestEscInWordIsQueued() {
+    fixture::Reset();
+    fixture::process_name = L"winword.exe";
+    TextContext context;
+    context.transitory = false;
+    context.Show(L"\u00E1|");
+    ImeOwner ime;
+    ime->host_process_name_ = L"winword.exe";
+    ime->OnPushContext(&context);
+    ime->input_scope_check_pending_ = false;
+    ime->engine_.SetInputMethod(vn_ime::core::InputMethod::Telex);
+    for (const wchar_t key : {L'a', L's'}) ime->engine_.ProcessKey(key);
+    ime->direct_inline_display_length_ = 1;
+    context.refuse_sync = true;
+    context.refusal = TF_E_SYNCHRONOUS;
+    Expect(ime->TryProcessDirectCommitEsc(&context) && context.queued.size() == 1,
+           "Esc in Word: a refused edit is queued");
+    context.RunQueued();
+    Expect(context.text == L"as", "Esc in Word: and gives the keys back");
 }
 
 // An application asks the function provider for ITfFnReconversion the way TSF
@@ -1883,59 +2122,6 @@ void TestRewriteSurvivesLostMarker() {
     }
 }
 
-// A box in a Chromium page, typed into through OnKeyDown. The document is
-// Chromium's text store, which keeps the word it was handed whatever becomes
-// of the page; fixture::page is what the renderer last reported.
-struct ComposedBox {
-    TextContext context;
-    ImeOwner ime;
-    explicit ComposedBox(std::wstring_view shown,
-                         const wchar_t* window = L"Chrome_WidgetWin_1") {
-        fixture::Reset();
-        fixture::process_name = L"chatgpt.exe";
-        fixture::window_class = window;
-        fixture::config.input_method = vn_ime::core::InputMethod::VNI;
-        ime->host_process_name_ = L"chatgpt.exe";
-        ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
-        ime->OnPushContext(&context);
-        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
-                   !ime->IsSecureInputContext(),
-               "emptied box: the fixture is an ordinary field");
-        context.Show(shown);
-        PageCatchesUp();
-    }
-    void PageCatchesUp() {
-        fixture::page = context.composed
-            ? fixture::Page{context.text, context.composed->first,
-                            context.composed->second - context.composed->first}
-            : fixture::Page{context.text, context.caret, 0};
-    }
-    void PageShows(std::wstring_view value) {
-        const size_t at = value.find(L'|');
-        std::wstring text(value);
-        text.erase(at, 1);
-        fixture::page = fixture::Page{std::move(text), at, 0};
-    }
-    // True when the service took the key; the host types it otherwise.
-    bool Press(WPARAM key) {
-        BOOL eaten = FALSE;
-        fixture::tick += 100;
-        ime->OnKeyDown(&context, key, 1, &eaten);
-        if (!eaten && (key == VK_SPACE || (key >= L'0' && key <= L'9'))) {
-            context.text.insert(context.caret, 1, static_cast<wchar_t>(key));
-            ++context.caret;
-        }
-        return eaten != FALSE;
-    }
-    void Type(const wchar_t* keys, bool page_follows = true) {
-        for (; *keys; ++keys) {
-            Press(static_cast<WPARAM>(*keys));
-            if (page_follows) PageCatchesUp();
-        }
-    }
-    std::wstring Shown() const { return ime->engine_.GetDisplayString(); }
-};
-
 // A page may send the message and empty the box by itself, no click and no key
 // ending the word. Chromium's text store does not say so: "cam on" and then 1
 // was "\u00F3n" in the empty box, and Enter sent "on" again. The old word is
@@ -2315,6 +2501,13 @@ int main() {
     TestEndCompositionFailureKeepsWord();
     TestKeysWithoutContextPassThrough();
     TestQueuedCommitKeepsKeys();
+    TestQueuedCommitKeepsSpelling();
+    TestDeactivateEndsComposition();
+    TestReconvertWithoutSelection();
+    TestReconversionInPlainKeysField();
+    TestBackspaceReadsOnlyTransitoryText();
+    TestEscRefusedLeavesNoGuard();
+    TestEscInWordIsQueued();
     TestExternalReconversionReachable();
     TestExternalReconversionLimitedToCompositionHosts();
     TestExplorerRenameTypesDigit();
