@@ -2688,7 +2688,8 @@ const speller::CorrectionResult& Engine::CachedCorrection() const {
     return correction_cache_result_;
 }
 
-void Engine::RestoreWord(std::wstring_view raw_keys, std::wstring_view shown) {
+void Engine::RestoreWord(std::wstring_view raw_keys, std::wstring_view shown,
+                         bool keeps_typed_spelling) {
     SecureClear();
     for (const wchar_t key : raw_keys) {
         ProcessKey(key);
@@ -2696,6 +2697,7 @@ void Engine::RestoreWord(std::wstring_view raw_keys, std::wstring_view shown) {
     if (shown.empty() || raw_keys_.empty() || raw_overflow_bypass_) {
         return;
     }
+    suppress_auto_correct_ = keeps_typed_spelling;
     std::wstring now = GetDisplayString();
     if (now != shown) {
         backspace_display_.assign(shown);

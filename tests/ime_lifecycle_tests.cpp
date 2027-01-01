@@ -2846,6 +2846,31 @@ void TestLetterInsideWord() {
     }
 }
 
+// "emmk" and a Backspace is emm, the user's own spelling. Reopened with
+// Backspace and closed again with Space, nothing typed in between, it was em:
+// the last letter was taken for a key that had bounced.
+void TestReopenedWordKeepsItsSpelling() {
+    using vn_ime::core::InputMethod;
+    struct Case { const wchar_t* keys; const wchar_t* text; };
+    for (const wchar_t* host : {L"wpfapp.exe", L"notepad.exe"}) {
+        for (const InputMethod method :
+             {InputMethod::Telex, InputMethod::SimpleTelex, InputMethod::VNI}) {
+            for (const Case& c : {Case{L"emmk<_", L"emm "}, Case{L"emmk<_<_", L"emm "},
+                                  Case{L"emmk<_<_<_", L"emm "}, Case{L"bannk<_<_", L"bann "},
+                                  Case{L"emmk<_<<_", L"em "},
+                                  // A key typed after it was reopened: a word like any other.
+                                  Case{L"emmk<_<<m_", L"em "},
+                                  Case{L"emm_", L"em "}}) {
+                TestFirstBox box(host, method);
+                box.Type(c.keys);
+                const bool right = box.context.text == c.text;
+                Expect(right, "reopened word: closed again, it is spelled as the user left it");
+                if (!right) std::printf("    (%ls in %ls gave %ls)\n", c.keys, host, box.context.text.c_str());
+            }
+        }
+    }
+}
+
 // Space typed in the middle of a word and taken back with Backspace. The keys
 // that follow read as if the space had not been there: the application used to
 // take it off by itself, and the next key had only the text to go by.
@@ -3158,6 +3183,7 @@ int main() {
     TestBackspaceAfterWordWithoutSpace();
     TestBackspaceInScintillaNeedsTheSpace();
     TestBackspaceInDirectEditNeedsTheSpace();
+    TestReopenedWordKeepsItsSpelling();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

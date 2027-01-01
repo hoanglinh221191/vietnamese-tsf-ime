@@ -683,6 +683,9 @@ struct CommitUndoEntry {
     std::wstring original_text;
     std::wstring display_text;
     core::InputMethod method = core::InputMethod::Telex;
+    // Engine::KeepsTypedSpelling when the word was committed. Reopened and
+    // committed again with no key in between, it is still the user's spelling.
+    bool keeps_typed_spelling = false;
     enum class TransformKind : uint8_t {
         None,
         SpellerCorrection,
@@ -716,6 +719,7 @@ inline void SecureClearCommitUndoEntry(CommitUndoEntry& entry) noexcept {
     SecureEraseCommitUndoString(entry.original_text);
     SecureEraseCommitUndoString(entry.display_text);
     entry.method = core::InputMethod::Telex;
+    entry.keeps_typed_spelling = false;
     entry.transform_kind = CommitUndoEntry::TransformKind::None;
     entry.selection_generation = 0;
     entry.committed_tick = 0;

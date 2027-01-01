@@ -142,7 +142,12 @@ public:
     // "hoặ" over "hoawj", which put the tone on the o. Replaying the keys
     // alone brought back laws and họă. The word comes back as `shown`, and
     // the next key types on from the keys, as after the Backspace itself.
-    void RestoreWord(std::wstring_view raw_keys, std::wstring_view shown);
+    //
+    // `keeps_typed_spelling` is what KeepsTypedSpelling said of the word when
+    // it was committed, and it says so again until the next key: "emmk" and a
+    // Backspace is emm, and reopened and committed once more it was em.
+    void RestoreWord(std::wstring_view raw_keys, std::wstring_view shown,
+                     bool keeps_typed_spelling = false);
 
     // The spelling on screen is the user's own: a mark key was pressed twice
     // to give the letter back, or the word was edited with Backspace. The

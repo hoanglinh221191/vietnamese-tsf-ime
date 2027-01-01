@@ -12074,6 +12074,7 @@ void VietnameseIME::CaptureFakeBackspaceResume(bool has_trailing_space) {
     entry.raw_keys = engine_.GetRawString();
     entry.display_text = engine_.GetDisplayString();
     entry.method = engine_.GetInputMethod();
+    entry.keeps_typed_spelling = engine_.KeepsTypedSpelling();
     entry.committed_tick = ::GetTickCount64();
     entry.hwnd = GetBestFocusWindow();
     entry.has_trailing_space = has_trailing_space;
@@ -12114,7 +12115,8 @@ bool VietnameseIME::TryResumeFakeBackspaceOnBackspace() {
         // The length below is the word's on screen, so the engine has to show
         // that word, not whatever its keys type on their own.
         engine_.RestoreWord(fake_backspace_resume_entry_->raw_keys,
-                            fake_backspace_resume_entry_->display_text);
+                            fake_backspace_resume_entry_->display_text,
+                            fake_backspace_resume_entry_->keeps_typed_spelling);
         direct_inline_display_length_ = fake_backspace_resume_entry_->display_text.length();
         fake_backspace_resume_entry_->has_trailing_space = false;
         // The length only: the word is what the user typed, and a log line
@@ -16125,7 +16127,8 @@ void VietnameseIME::ClearLastCommitUndo() noexcept {
 
 void VietnameseIME::ReplayCommittedWord(const CommitUndoEntry& entry) {
     if (entry.transform_kind == CommitUndoEntry::TransformKind::None) {
-        engine_.RestoreWord(entry.raw_keys, entry.display_text);
+        engine_.RestoreWord(entry.raw_keys, entry.display_text,
+                            entry.keeps_typed_spelling);
         return;
     }
     engine_.Clear();
@@ -16512,6 +16515,7 @@ void VietnameseIME::CaptureCommitUndo(
 
     CommitUndoEntry entry;
     entry.raw_keys = raw;
+    entry.keeps_typed_spelling = engine_.KeepsTypedSpelling();
     entry.original_text.assign(original_text);
     entry.display_text = display;
     entry.method = engine_.GetInputMethod();
@@ -16629,6 +16633,7 @@ void VietnameseIME::CaptureCommitUndoDirectInlineTsf(
 
     CommitUndoEntry entry;
     entry.raw_keys = raw;
+    entry.keeps_typed_spelling = engine_.KeepsTypedSpelling();
     entry.original_text.assign(original_text);
     entry.display_text = display;
     entry.method = engine_.GetInputMethod();
@@ -16675,6 +16680,7 @@ void VietnameseIME::CaptureCommitUndoDirectInline(
 
     CommitUndoEntry entry;
     entry.raw_keys = raw;
+    entry.keeps_typed_spelling = engine_.KeepsTypedSpelling();
     entry.original_text.assign(original_text);
     entry.display_text = display;
     entry.method = engine_.GetInputMethod();

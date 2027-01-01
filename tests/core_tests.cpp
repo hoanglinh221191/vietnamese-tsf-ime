@@ -13110,6 +13110,50 @@ void test_um_interjection() {
 // a key. This keeps the engine's half of it from regressing: the common
 // syllables, the composition path's ProcessKey and BackspaceDisplayChar, and
 // the same after Space and Backspace reopen the word (RestoreWord).
+// A word edited with Backspace, closed and reopened, is as it was before it
+// was closed: shown the same, still the user's spelling, and the next key reads
+// the same as if it had never been closed.
+void test_reopened_word_keeps_spelling() {
+    std::cout << "\nRunning test_reopened_word_keeps_spelling..." << std::endl;
+    size_t runs = 0, shown_differs = 0, flag_differs = 0, next_differs = 0;
+    for (const InputMethod method : {InputMethod::Telex, InputMethod::VNI}) {
+        for (const CorrectionLevel level : {CorrectionLevel::Normal, CorrectionLevel::Experimental}) {
+            for (size_t i = 0; i < speller::DICTIONARY_SIZE; i += 23) {
+                std::wstring keys = rules::ReconstructRawKeys(speller::DICTIONARY[i], method);
+                if (keys.empty()) continue;
+                keys.push_back(keys.back());
+                Engine typed(method);
+                typed.SetCorrectionLevel(level);
+                for (const wchar_t key : keys) typed.ProcessKey(key);
+                typed.ProcessKey(L'k');
+                typed.BackspaceDisplayChar();
+                const std::wstring raw = typed.GetRawString();
+                const std::wstring shown = typed.GetDisplayString();
+                if (raw.empty() || !typed.KeepsTypedSpelling()) continue;
+                ++runs;
+                Engine reopened(method);
+                reopened.SetCorrectionLevel(level);
+                reopened.RestoreWord(raw, shown, typed.KeepsTypedSpelling());
+                shown_differs += reopened.GetDisplayString() != shown;
+                flag_differs += !reopened.KeepsTypedSpelling();
+                typed.ProcessKey(L'n');
+                reopened.ProcessKey(L'n');
+                next_differs += typed.GetDisplayString() != reopened.GetDisplayString() ||
+                    typed.KeepsTypedSpelling() != reopened.KeepsTypedSpelling();
+            }
+        }
+    }
+    assert_true(runs > 500, "Reopened words: enough of them were tried");
+    assert_true(shown_differs == 0, "A reopened word shows what was on screen");
+    assert_true(flag_differs == 0, "A reopened word is still the user's spelling");
+    assert_true(next_differs == 0, "The next key reads a reopened word as it was");
+
+    Engine plain(InputMethod::Telex);
+    plain.RestoreWord(L"emm", L"emm");
+    assert_true(!plain.KeepsTypedSpelling(),
+                "A word nobody edited is not marked as the user's spelling");
+}
+
 void test_typo_backspace_retype() {
     std::cout << "\nRunning test_typo_backspace_retype..." << std::endl;
     struct Canon {
@@ -15228,6 +15272,7 @@ int main() {
     test_um_interjection();
     test_shorthand_typed_casing();
     test_typo_backspace_retype();
+    test_reopened_word_keeps_spelling();
     test_given_back_keys();
     test_backspace_shows_the_word_less_one();
     test_slip_repair_leaves_english_alone();

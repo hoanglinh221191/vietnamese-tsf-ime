@@ -1165,6 +1165,7 @@ private:
         std::wstring raw_keys;
         std::wstring display_text;
         core::InputMethod method = core::InputMethod::Telex;
+        bool keeps_typed_spelling = false;  // as in CommitUndoEntry
         ULONGLONG committed_tick = 0;
         HWND hwnd = nullptr;
         bool has_trailing_space = false;
