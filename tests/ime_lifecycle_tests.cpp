@@ -2871,6 +2871,25 @@ void TestReopenedWordKeepsItsSpelling() {
     }
 }
 
+// Two keys pressed almost together are put in order, except with correction
+// off: that is to change nothing that was typed.
+void TestKeyOrderWithCorrectionOff() {
+    using vn_ime::core::CorrectionLevel;
+    for (const CorrectionLevel level : {CorrectionLevel::Off, CorrectionLevel::Normal}) {
+        TestFirstBox box(L"notepad.exe", vn_ime::core::InputMethod::Telex);
+        fixture::config.auto_correct_level = level;
+        box.ime->engine_.SetCorrectionLevel(level);
+        const wchar_t* keys = L"GNU";
+        for (const unsigned gap : {300u, 12u, 300u}) {
+            BOOL eaten = FALSE;
+            fixture::tick += gap;
+            box.ime->OnKeyDown(&box.context, static_cast<WPARAM>(*keys++), 1, &eaten);
+        }
+        Expect(box.context.text == (level == CorrectionLevel::Off ? L"gnu" : L"ngu"),
+               "correction off: keys stay in the order they came");
+    }
+}
+
 // Space typed in the middle of a word and taken back with Backspace. The keys
 // that follow read as if the space had not been there: the application used to
 // take it off by itself, and the next key had only the text to go by.
@@ -3184,6 +3203,7 @@ int main() {
     TestBackspaceInScintillaNeedsTheSpace();
     TestBackspaceInDirectEditNeedsTheSpace();
     TestReopenedWordKeepsItsSpelling();
+    TestKeyOrderWithCorrectionOff();
     Expect(fixture::total_input_or_message_requests == 0,
            "lifecycle tests never dispatch synthetic input or window messages");
     std::printf("IME lifecycle integration: %u passed, %u failed\n", passed, failed);

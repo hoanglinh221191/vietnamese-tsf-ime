@@ -284,7 +284,8 @@ private:
     // onset, the reverse pair is one, and they arrived within that window - so
     // appending `ch` should type the swapped pair instead. Deliberately also
     // requires `ch` to be a vowel: that is what makes the word Vietnamese-
-    // shaped, and it leaves strings like "html" or "htaccess" alone.
+    // shaped, and it leaves strings like "html" or "htaccess" alone. Never with
+    // correction off, which is to change nothing that was typed: GNU was NGU.
     bool ShouldRepairRolledOnset(wchar_t ch) const noexcept;
 
     InputMethod method_;

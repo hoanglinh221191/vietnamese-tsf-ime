@@ -11688,6 +11688,20 @@ void test_fake_backspace_and_coreldraw_compatibility() {
                   "A rolled 'hn' becomes 'nh'");
         assert_eq(typed(InputMethod::Telex, L"Htu73", 5).substr(0, 2), L"Th",
                   "The capital travels with its own letter");
+        // Correction off is to change nothing that was typed.
+        for (const wchar_t* keys : {L"GNU", L"gnomeShell", L"htu", L"igor", L"hcao"}) {
+            for (const InputMethod method :
+                 {InputMethod::Telex, InputMethod::SimpleTelex, InputMethod::VNI}) {
+                Engine engine(method);
+                engine.SetCorrectionLevel(CorrectionLevel::Off);
+                for (const wchar_t* c = keys; *c; ++c) {
+                    engine.SetLastKeyIntervalMs(c == keys + 1 ? 12 : 300);
+                    engine.ProcessKey(*c);
+                }
+                assert_eq(engine.GetRawString(), keys,
+                          "With correction off a fast pair keeps its order");
+            }
+        }
         // The third key decides. A consonant means this was never a Vietnamese
         // onset, so nothing is swapped.
         assert_eq(typed(InputMethod::Telex, L"html", 5), L"html",

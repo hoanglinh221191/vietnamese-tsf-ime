@@ -1963,7 +1963,8 @@ inline bool IsVietnameseOnsetPair(wchar_t first, wchar_t second) noexcept {
 // the vowel is what makes this safe: "ht" alone could still become "html", but
 // "ht" followed by a vowel has no reading other than a transposed "th".
 bool Engine::ShouldRepairRolledOnset(wchar_t ch) const noexcept {
-    if (has_escaped_ || raw_overflow_bypass_) {
+    if (correction_level_ == CorrectionLevel::Off ||
+        has_escaped_ || raw_overflow_bypass_) {
         return false;
     }
     if (raw_keys_.length() != 2) {
