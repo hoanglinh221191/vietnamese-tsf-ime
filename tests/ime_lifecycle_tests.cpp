@@ -2770,6 +2770,58 @@ struct TestFirstBox {
     }
 };
 
+// A commit the host queued belongs to the word it was asked for. Run after that
+// word was closed some other way, it closed the one begun since, whose next key
+// then started a word of its own.
+void TestQueuedCommitIsForItsOwnWord() {
+    enum class Next { AnotherWord, NoWord, SameWord };
+    for (const int kind : {0, 1, 2, 3}) {
+        for (const Next next : {Next::AnotherWord, Next::NoWord, Next::SameWord}) {
+            TestFirstBox box(L"notepad.exe", vn_ime::core::InputMethod::Telex);
+            std::vector<INPUT> sent;
+            fixture::delivered_input = &sent;
+            box.Type(L"a");
+            box.context.refuse_sync = true;
+            switch (kind) {
+                case 0: box.ime->CommitCompositionSync(&box.context); break;
+                case 1: box.ime->FinishCompositionAsShown(&box.context); break;
+                case 2: box.ime->QueueFinishCompositionAsShown(); break;
+                case 3: box.ime->CommitCompositionSync(&box.context, VK_LEFT); break;
+            }
+            box.context.refuse_sync = false;
+            Expect(box.context.queued.size() == 1 && box.ime->HasActiveComposition(),
+                   "late commit: the fixture has a commit queued");
+            if (next != Next::SameWord) {
+                box.ime->EndComposition(1, false);
+                box.HostTypes(L'_');
+            }
+            if (next == Next::AnotherWord) box.Type(L"ba");
+            sent.clear();
+            box.context.RunQueued();
+            const bool replayed = !sent.empty();
+            if (next == Next::AnotherWord) {
+                Expect(box.ime->HasActiveComposition() && !replayed &&
+                           box.ime->engine_.GetRawString() == L"ba",
+                       "late commit: the word begun since is left open, and no key lands in it");
+                box.Type(L"s");
+                Expect(box.context.text == L"a b\u00E1",
+                       "late commit: the next key goes on with that word");
+                // A commit queued for this word closes it.
+                box.context.refuse_sync = true;
+                box.ime->CommitCompositionSync(&box.context);
+                box.context.refuse_sync = false;
+                box.context.RunQueued();
+                Expect(!box.ime->HasActiveComposition() && box.context.text == L"a b\u00E1",
+                       "late commit: one queued for the new word closes it");
+            } else {
+                Expect(!box.ime->HasActiveComposition() && replayed == (kind == 3),
+                       "late commit: its own word is closed and its key replayed");
+            }
+            fixture::delivered_input = nullptr;
+        }
+    }
+}
+
 // A letter typed inside a word on screen goes in at the caret. It was read at
 // the end of the word when the word allowed it there: h in b|an gave banh.
 void TestLetterInsideWord() {
@@ -3083,6 +3135,7 @@ int main() {
     TestKeysWithoutContextPassThrough();
     TestQueuedCommitKeepsKeys();
     TestQueuedCommitKeepsSpelling();
+    TestQueuedCommitIsForItsOwnWord();
     TestDeactivateEndsComposition();
     TestReconvertWithoutSelection();
     TestReconversionInPlainKeysField();

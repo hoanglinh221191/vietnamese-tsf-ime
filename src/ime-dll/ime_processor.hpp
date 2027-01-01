@@ -213,6 +213,10 @@ public:
     
     // Check if composition is active
     bool HasActiveComposition() const noexcept { return active_composition_.Get() != nullptr; }
+    // Tells one composition from the next; 0 when none is open.
+    ULONGLONG CurrentComposition() const noexcept {
+        return active_composition_ ? composition_serial_ : 0;
+    }
     // Whether this service's open composition lives in `pic`.
     bool ActiveCompositionIsIn(ITfContext* pic) const noexcept;
 
@@ -613,6 +617,7 @@ private:
     // Core Vietnamese IME state
     core::Engine engine_;
     ComPtr<ITfComposition> active_composition_;
+    ULONGLONG composition_serial_ = 0;  // one more with each one started
     TfGuidAtom display_attribute_atom_ = 0;
     DWORD mouse_cookie_ = 0;
 

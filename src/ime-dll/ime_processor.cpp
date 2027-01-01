@@ -2332,14 +2332,16 @@ public:
           ref_count_(1),
           replay_vk_(replay_vk),
           host_owned_commit_delimiter_(host_owned_commit_delimiter),
-          input_scope_generation_(ime ? ime->input_scope_generation_ : 0) {
+          input_scope_generation_(ime ? ime->input_scope_generation_ : 0),
+          composition_(ime ? ime->CurrentComposition() : 0) {
         if (ime_) ime_->AddRef();
         if (pic_) pic_->AddRef();
     }
 
     EditSession(VietnameseIME* ime, ITfContext* pic, EditAction action, const std::wstring& str) noexcept
         : ime_(ime), pic_(pic), action_(action), ch_(0), requested_range_(nullptr), ref_count_(1), str_(str), replay_vk_(0),
-          input_scope_generation_(ime ? ime->input_scope_generation_ : 0) {
+          input_scope_generation_(ime ? ime->input_scope_generation_ : 0),
+          composition_(ime ? ime->CurrentComposition() : 0) {
         if (ime_) ime_->AddRef();
         if (pic_) pic_->AddRef();
     }
@@ -2415,6 +2417,20 @@ public:
         if (!ime_ || !pic_) {
             logger::Log(logger::Level::Error, L"EditSession: ime_ or pic_ is null");
             return E_FAIL;
+        }
+
+        // A commit the host had queued, run after its word was closed some
+        // other way and another one begun. That word is not its to close, and
+        // a key it was to replay would land in it.
+        if ((action_ == EditAction::Commit ||
+             action_ == EditAction::FinishCompositionAsShown) &&
+            composition_ != 0 && ime_->HasActiveComposition() &&
+            ime_->CurrentComposition() != composition_) {
+            logger::LogFormat(logger::Level::Warning,
+                L"EditSession: the word this commit was queued for is closed; "
+                L"the one open now is left alone (replay=%d)",
+                replay_vk_ != 0 ? 1 : 0);
+            return S_OK;
         }
 
         struct SelectionUpdateGuard {
@@ -4062,6 +4078,8 @@ private:
     WORD replay_vk_ = 0;
     wchar_t host_owned_commit_delimiter_ = L'\0';
     ULONGLONG input_scope_generation_ = 0;
+    // The composition open when this was asked for, 0 for none.
+    ULONGLONG composition_ = 0;
     // Filled only when a commit is queued; zeroed by its own destructor.
     VietnameseIME::QueuedCommitInput queued_commit_;
 };
@@ -13681,6 +13699,7 @@ HRESULT VietnameseIME::StartComposition(
     }
     
     if (SUCCEEDED(hr)) {
+        ++composition_serial_;
         HWND target = GetBestFocusWindow();
         if (target) {
             if (active_subclassed_hwnd_) {
