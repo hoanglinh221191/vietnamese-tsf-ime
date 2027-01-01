@@ -8579,6 +8579,96 @@ void test_reconversion_caret_at_word_end() {
     }
 }
 
+void test_reconversion_caret_inside_word() {
+    std::cout << "\nRunning test_reconversion_caret_inside_word..." << std::endl;
+
+    // What a word on screen reads after one key typed at "|". A key no edit
+    // comes back for is typed by the host, at the caret.
+    const auto typed = [](std::wstring text, wchar_t key, InputMethod method) {
+        size_t caret = text.find(L'|');
+        text.erase(caret, 1);
+        if (const auto edit = BuildReconversionEdit(text, caret, caret, key, method)) {
+            text.replace(edit->start, edit->end - edit->start, edit->replacement);
+            caret = edit->start + edit->selection_start;
+        } else {
+            text.insert(caret++, 1, key);
+        }
+        return text.insert(caret, 1, L'|');
+    };
+    struct Case { const wchar_t* text; wchar_t key; const wchar_t* expected; };
+    const Case letters[] = {
+        {L"b|an", L'h', L"bh|an"}, {L"s|a", L'p', L"sp|a"},
+        {L"b|a", L'n', L"bn|a"}, {L"ch|\u1EA3n", L'g', L"chg|\u1EA3n"},
+        {L"kh|\u1EE9", L't', L"kht|\u1EE9"}, {L"t|an", L'h', L"th|an"},
+        {L"v|\u1EC7t", L'i', L"vi|\u1EC7t"}, {L"b|i\u1EBFn", L'g', L"bg|i\u1EBFn"}};
+    for (const InputMethod method : {InputMethod::Telex, InputMethod::SimpleTelex,
+                                     InputMethod::VNI}) {
+        for (const Case& c : letters) {
+            assert_eq(typed(c.text, c.key, method), c.expected,
+                      "A letter typed inside a word goes in at the caret");
+        }
+    }
+    // a, e and o are letters in Telex as often as they are marks.
+    for (const InputMethod method : {InputMethod::Telex, InputMethod::SimpleTelex}) {
+        for (const Case& c : {Case{L"tr|o", L'a', L"tra|o"},
+                              Case{L"m|\u1EE7", L'a', L"m\u1EA3|u"},
+                              Case{L"b|\u1ECD", L'e', L"b\u1EB9|o"},
+                              Case{L"v|i", L'o', L"vo|i"}, Case{L"b|\u1EBB", L'o', L"bo|\u1EBB"},
+                              // The r of tra is not to become a hook.
+                              Case{L"t|ra", L'o', L"to|ra"},
+                              Case{L"t|r\u1EDBi", L'u', L"tu|r\u1EDBi"}}) {
+            assert_eq(typed(c.text, c.key, method), c.expected,
+                      "A Telex a, e or o typed inside a word is a letter at the caret");
+        }
+        for (const Case& c : {Case{L"t|an", L'a', L"t|\u00E2n"},
+                              Case{L"m|ai", L's', L"m|\u00E1i"},
+                              Case{L"tro|ng", L'o', L"tr\u00F4|ng"},
+                              Case{L"d|i", L'd', L"\u0111|i"},
+                              Case{L"hu|\u01A1", L'w', L"h\u01B0\u01A1|"}}) {
+            const std::wstring after = typed(c.text, c.key, method);
+            std::wstring bare = after, expected = c.expected;
+            std::erase(bare, L'|');
+            std::erase(expected, L'|');
+            assert_eq(bare, expected, "A mark key inside a word still marks it");
+        }
+    }
+
+    // The same over the dictionary: a key inside a word marks letters that are
+    // there, or puts its own letter at the caret, and never anything else.
+    const auto bare_letters = [](std::wstring text) {
+        for (wchar_t& c : text) {
+            rules::VowelData vowel;
+            if (rules::GetVowelData(c, vowel)) c = vowel.base;
+            else if (c == L'\u0111') c = L'd';
+        }
+        return text;
+    };
+    size_t tried = 0, wrong = 0;
+    for (size_t i = 0; i < speller::DICTIONARY_SIZE; i += 7) {
+        const std::wstring word(speller::DICTIONARY[i]);
+        const std::wstring bare = bare_letters(word);
+        for (size_t caret = 1; caret < word.length(); ++caret) {
+            for (wchar_t key = L'a'; key <= L'z'; ++key) {
+                for (const InputMethod method : {InputMethod::Telex, InputMethod::VNI}) {
+                    const auto edit = BuildReconversionEdit(word, caret, caret, key, method);
+                    ++tried;
+                    if (!edit) continue;
+                    std::wstring after = word;
+                    after.replace(edit->start, edit->end - edit->start, edit->replacement);
+                    after = bare_letters(after);
+                    std::wstring inserted = bare;
+                    // w at the caret of a Telex word is the letter \u01B0.
+                    inserted.insert(caret, 1, key == L'w' ? L'u' : key);
+                    if (after == bare) continue;
+                    if (after != inserted || edit->selection_start != caret + 1) ++wrong;
+                }
+            }
+        }
+    }
+    assert_true(tried > 50000 && wrong == 0,
+                "Inside a dictionary word a letter never lands anywhere but at the caret");
+}
+
 void test_reach_back_and_closed_diphthongs() {
     std::cout << "\nRunning test_reach_back_and_closed_diphthongs..." << std::endl;
 
@@ -15123,6 +15213,7 @@ int main() {
     test_tone_placement_style();
     test_reach_back_and_closed_diphthongs();
     test_reconversion_caret_at_word_end();
+    test_reconversion_caret_inside_word();
     test_auto_word_segmentation_candidates();
     test_auto_word_segmentation_commit_decision();
     test_fuzzy_input_decisions();

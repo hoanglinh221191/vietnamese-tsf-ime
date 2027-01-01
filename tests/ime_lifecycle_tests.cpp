@@ -2741,6 +2741,30 @@ struct TestFirstBox {
     }
 };
 
+// A letter typed inside a word on screen goes in at the caret. It was read at
+// the end of the word when the word allowed it there: h in b|an gave banh.
+void TestLetterInsideWord() {
+    using vn_ime::core::InputMethod;
+    struct Case { InputMethod method; const wchar_t* shown; const wchar_t* keys; const wchar_t* text; };
+    for (const wchar_t* host : {L"wpfapp.exe", L"notepad.exe", L"winword.exe", L"opera.exe"}) {
+        for (const Case& c : {Case{InputMethod::Telex, L"b|an", L"h", L"bhan"},
+                              Case{InputMethod::VNI, L"b|an", L"h", L"bhan"},
+                              Case{InputMethod::VNI, L"s|a", L"p", L"spa"},
+                              Case{InputMethod::Telex, L"tr|o", L"a", L"trao"},
+                              Case{InputMethod::Telex, L"t|ra", L"o", L"tora"},
+                              Case{InputMethod::Telex, L"t|an", L"h", L"than"},
+                              Case{InputMethod::Telex, L"h|oang", L"f", L"ho\u00E0ng"},
+                              Case{InputMethod::VNI, L"h|oang", L"2", L"ho\u00E0ng"}}) {
+            TestFirstBox box(host, c.method);
+            box.context.Show(c.shown);
+            box.Type(c.keys);
+            const bool right = box.context.text == c.text;
+            Expect(right, "inside a word: the letter goes in at the caret");
+            if (!right) std::printf("    (%ls in %ls gave %ls)\n", c.keys, c.shown, box.context.text.c_str());
+        }
+    }
+}
+
 // Space typed in the middle of a word and taken back with Backspace. The keys
 // that follow read as if the space had not been there: the application used to
 // take it off by itself, and the next key had only the text to go by.
@@ -3046,6 +3070,7 @@ int main() {
     TestWordThePageEmptiedAway();
     TestLongEditGoesOutInParts();
     TestAutoCapitalLeavesTextAfterCaret();
+    TestLetterInsideWord();
     TestBackspaceReopensWordInOrdinaryApps();
     TestBackspaceAfterWordWithoutSpace();
     TestBackspaceInScintillaNeedsTheSpace();

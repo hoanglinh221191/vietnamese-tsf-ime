@@ -3190,6 +3190,21 @@ static ToneMark GetWordTone(std::wstring_view word) noexcept {
     return ToneMark::None;
 }
 
+// The same letters, whatever marks they carry.
+static bool HaveSameBaseLetters(std::wstring_view left,
+                                std::wstring_view right) noexcept {
+    const auto base = [](wchar_t c) noexcept {
+        rules::VowelData vowel;
+        if (rules::GetVowelData(c, vowel)) {
+            return vowel.base;
+        }
+        const wchar_t lower = rules::ToLower(c);
+        return lower == L'\u0111' ? L'd' : lower;
+    };
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                      [&](wchar_t a, wchar_t b) { return base(a) == base(b); });
+}
+
 std::optional<ReconversionCandidate> BuildReconversionCandidateWithSelection(
     std::wstring_view committed_word,
     size_t selection_start,
@@ -3277,28 +3292,36 @@ std::optional<ReconversionCandidate> BuildReconversionCandidateWithSelection(
             method);
     };
 
+    // Inside a word a key read at the end of it may only mark a letter that is
+    // there already. One that made the word longer was typed as a letter, and a
+    // letter belongs at the caret: h in b|an came out banh, and the Telex a in
+    // tr|o came out troa.
     if (key_is_tone_or_mod || at_end) {
         auto candidate = build_append_candidate();
-        if (candidate) {
+        if (candidate &&
+            (at_end ||
+             candidate->replacement.length() <= committed_word.length())) {
             SecureErase(raw);
             return candidate;
         }
+        if (candidate) {
+            SecureErase(candidate->replacement);
+        }
     }
 
-    auto inserted = build_insert_candidate();
-    if (inserted) {
-        SecureErase(raw);
-        return inserted;
-    }
-
-    if (!key_is_tone_or_mod && !at_end) {
-        auto candidate = build_append_candidate();
-        SecureErase(raw);
-        return candidate;
-    }
-
+    // And a letter put at the caret has to be there afterwards, unless all it
+    // did was mark the letters around it, as w in hu|ơ does. Read together with
+    // the rest of the word it can use one up instead: o in t|ra makes tora,
+    // whose r is the hook of toả. The host types it then.
     SecureErase(raw);
-    return std::nullopt;
+    auto inserted = build_insert_candidate();
+    const size_t kept = committed_word.length() - (selection_end - selection_start);
+    if (inserted && inserted->replacement.length() <= kept &&
+        !HaveSameBaseLetters(inserted->replacement, committed_word)) {
+        SecureErase(inserted->replacement);
+        return std::nullopt;
+    }
+    return inserted;
 }
 
 bool ShouldAttemptTypedReconversion(
