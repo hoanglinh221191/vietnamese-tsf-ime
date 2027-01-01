@@ -369,6 +369,8 @@ private:
     // another way, and if nothing answers it is typed as ordinary text and the
     // log says so. See the definition.
     bool ResolveInputScopeWithoutRead(ITfContext* pic);
+    // A Chromium password field, whatever its input scope says.
+    static bool IsChromiumFieldWithKeyboardOff(ITfContext* pic);
     bool EnsureInputScopeForKey(ITfContext* pic, WPARAM key, bool test_sink);
     bool EnsureInputScopeForReconversion(ITfContext* pic);
     bool ExternalReconversionAllowedInHost();

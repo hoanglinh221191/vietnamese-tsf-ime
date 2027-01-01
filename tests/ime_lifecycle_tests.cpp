@@ -428,8 +428,45 @@ struct Range : ITfRange {
     HRESULT STDMETHODCALLTYPE GetContext(ITfContext** output) override { *output = owner; if (owner) owner->AddRef(); return owner ? S_OK : E_FAIL; }
 };
 
+// What an application says of a context besides its text. Nothing is set unless
+// a test sets it: the value is then empty and the answer S_FALSE, as TSF has it.
+struct Compartments final : ITfCompartmentMgr {
+    MOCK_REFS
+    struct Value final : ITfCompartment {
+        MOCK_REFS
+        std::optional<long> value;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+            *output = nullptr;
+            if (id != IID_IUnknown && id != IID_ITfCompartment) return E_NOINTERFACE;
+            *output = static_cast<ITfCompartment*>(this); AddRef(); return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE SetValue(TfClientId, const VARIANT*) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE GetValue(VARIANT* output) override {
+            VariantInit(output);
+            if (!value) return S_FALSE;
+            output->vt = VT_I4; output->lVal = *value; return S_OK;
+        }
+    };
+    Value keyboard_disabled, empty_context;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        *output = nullptr;
+        if (id != IID_IUnknown && id != IID_ITfCompartmentMgr) return E_NOINTERFACE;
+        *output = static_cast<ITfCompartmentMgr*>(this); AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCompartment(REFGUID id, ITfCompartment** output) override {
+        *output = nullptr;
+        Value* found = id == GUID_COMPARTMENT_KEYBOARD_DISABLED ? &keyboard_disabled
+                     : id == GUID_COMPARTMENT_EMPTYCONTEXT ? &empty_context : nullptr;
+        if (!found) return E_INVALIDARG;
+        *output = found; found->AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ClearCompartment(TfClientId, REFGUID) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumCompartments(IEnumGUID**) override { return E_NOTIMPL; }
+};
+
 struct Context : ITfContext {
     MOCK_REFS
+    Compartments compartments;
     ScopeProperty property;
     Range range;
     bool refuse_sync = false;
@@ -444,6 +481,7 @@ struct Context : ITfContext {
     explicit Context(InputScope scope = IS_DEFAULT) : property(scope) { range.owner = this; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
         *output = nullptr;
+        if (id == IID_ITfCompartmentMgr) return compartments.QueryInterface(id, output);
         if (id != IID_IUnknown && id != IID_ITfContext) return E_NOINTERFACE;
         *output = static_cast<ITfContext*>(this); AddRef(); return S_OK;
     }
@@ -953,6 +991,91 @@ void TestFailedScopeReadByWindow() {
                    ime->IsSecureInputContext() == c.secure &&
                    uia_probe::calls == c.uia_calls,
                c.what);
+    }
+}
+
+// A password field on a Chromium page reports IS_PRIVATE and nothing else, the
+// same as any field in a private window. Chromium turns the keyboard off in its
+// context, and that is what tells it: measured in Chromium 159, "ma1" went into
+// one as "m\u00E1".
+void TestChromiumPasswordField() {
+    struct Case {
+        const wchar_t* window;
+        InputScope scope;
+        std::optional<long> keyboard_disabled, empty_context;
+        bool secure;
+        const char* what;
+    };
+    constexpr const wchar_t* kChromium = L"Chrome_WidgetWin_1";
+    for (const bool asks_first : {false, true}) {
+        for (const Case& c : {
+                 Case{kChromium, IS_PRIVATE, 1, 1, true,
+                      "password field: Chromium's, as it is"},
+                 Case{kChromium, IS_PRIVATE, 1, std::nullopt, true,
+                      "password field: the keyboard off is enough"},
+                 Case{kChromium, IS_DEFAULT, std::nullopt, 1, true,
+                      "password field: nothing behind the context is enough"},
+                 Case{kChromium, IS_PRIVATE, std::nullopt, std::nullopt, false,
+                      "password field: a private window's text field is typed in"},
+                 Case{kChromium, IS_PRIVATE, 0, 0, false,
+                      "password field: turned off and on again is on"},
+                 Case{L"Qt5156QWindowIcon", IS_DEFAULT, 1, 1, false,
+                      "password field: only Chromium is taken at its word here"}}) {
+            fixture::Reset();
+            fixture::process_name = L"opera.exe";
+            fixture::window_class = c.window;
+            fixture::config.input_method = vn_ime::core::InputMethod::VNI;
+            TextContext context;
+            context.property.scope.value = c.scope;
+            context.compartments.keyboard_disabled.value = c.keyboard_disabled;
+            context.compartments.empty_context.value = c.empty_context;
+            context.Show(L"|");
+            ImeOwner ime;
+            ime->host_process_name_ = L"opera.exe";
+            ime->engine_.SetInputMethod(vn_ime::core::InputMethod::VNI);
+            ime->OnPushContext(&context);
+            unsigned taken = 0;
+            for (const wchar_t key : std::wstring_view(L"MA1")) {
+                BOOL eaten = TRUE;
+                fixture::tick += 100;
+                if (asks_first) ime->OnTestKeyDown(&context, key, 1, &eaten);
+                if (eaten) ime->OnKeyDown(&context, key, 1, &eaten);
+                taken += eaten != FALSE;
+            }
+            Expect(ime->IsSecureInputContext() == c.secure &&
+                       taken == (c.secure ? 0u : 3u) &&
+                       ime->engine_.HasPendingRaw() != c.secure &&
+                       context.text == (c.secure ? L"" : L"m\u00E1"),
+                   c.what);
+        }
+    }
+
+    // The scope could not be read: still a password field, and UI Automation
+    // is not asked. The read that was queued does not take it back.
+    for (const bool refused : {true, false}) {
+        fixture::Reset();
+        fixture::process_name = L"opera.exe";
+        fixture::window_class = kChromium;
+        Context context(IS_PRIVATE);
+        context.compartments.keyboard_disabled.value = 1;
+        context.refuse_sync = refused;
+        context.property.fail_value = !refused;
+        ImeOwner ime;
+        ime->focused_is_password_probe_ = &uia_probe::Probe;
+        uia_probe::Reset(false);
+        ime->MarkInputScopeCheckPending(&context);
+        Expect(ime->EnsureInputScopeCheckedForTextKey(&context) &&
+                   ime->IsSecureInputContext() && uia_probe::calls == 0,
+               "password field: found without reading the scope");
+        context.RunQueued();
+        Expect(ime->IsSecureInputContext() && !ime->input_scope_check_pending_,
+               "password field: still one after the queued read");
+        // Tab to the next field of the form.
+        Context next;
+        ime->OnPushContext(&next);
+        Expect(ime->EnsureInputScopeForKey(&next, 'A', true) &&
+                   !ime->IsSecureInputContext(),
+               "password field: the field after it is typed in");
     }
 }
 
@@ -2832,6 +2955,7 @@ int main() {
     TestRefusedReadIsAskedAgain();
     TestNoSelectionStillReadsScope();
     TestFailedScopeReadByWindow();
+    TestChromiumPasswordField();
     TestRepeatedBrowserFocusPreservesWord();
     TestReconversionScopePreflight();
     TestRestoreAfterBackgroundActivation();

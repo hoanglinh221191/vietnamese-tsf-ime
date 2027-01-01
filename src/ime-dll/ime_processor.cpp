@@ -568,6 +568,37 @@ bool IsTransitoryContext(ITfContext* pic) noexcept {
         (status.dwStaticFlags & TS_SS_TRANSITORY) != 0;
 }
 
+// The application has turned the keyboard off in this context, or says there is
+// no field behind it: text services leave its keys alone.
+bool ContextTurnsKeyboardOff(ITfContext* pic) noexcept {
+    ComPtr<ITfCompartmentMgr> compartments;
+    if (!pic ||
+        FAILED(pic->QueryInterface(
+            IID_ITfCompartmentMgr,
+            reinterpret_cast<void**>(compartments.GetAddressOf()))) ||
+        !compartments) {
+        return false;
+    }
+    for (const GUID* id : {&GUID_COMPARTMENT_KEYBOARD_DISABLED,
+                           &GUID_COMPARTMENT_EMPTYCONTEXT}) {
+        ComPtr<ITfCompartment> compartment;
+        if (FAILED(compartments->GetCompartment(
+                *id, compartment.GetAddressOf())) || !compartment) {
+            continue;
+        }
+        VARIANT value;
+        ::VariantInit(&value);
+        // S_FALSE and an empty value where it was never set.
+        const bool on = SUCCEEDED(compartment->GetValue(&value)) &&
+                        value.vt == VT_I4 && value.lVal != 0;
+        ::VariantClear(&value);
+        if (on) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class SelectionUpdateScope {
 public:
     explicit SelectionUpdateScope(bool& flag) noexcept
@@ -2405,7 +2436,8 @@ public:
                 return S_OK;
             }
 
-            bool password = false;
+            const bool keyboard_off = ime_->IsChromiumFieldWithKeyboardOff(pic_);
+            bool password = keyboard_off;
             bool plain_keys = false;
             // Hosts that do not implement input scopes still support ordinary
             // typing. Any other failure leaves the check pending, and the key
@@ -2486,7 +2518,7 @@ public:
                 VariantClear(&var);
                 return scope_unavailable(hr) ? S_OK : hr;
             };
-            HRESULT scope_hr = read_scope();
+            HRESULT scope_hr = keyboard_off ? S_OK : read_scope();
             if (FAILED(scope_hr)) {
                 const std::wstring focus_class =
                     GetClassNameOrEmpty(GetBestFocusWindow());
@@ -2521,8 +2553,9 @@ public:
             ime_->input_scope_check_pending_ = false;
             action_succeeded_ = true;
             logger::LogFormat(logger::Level::Info,
-                L"InputScope: applied generation=%llu password=%d plain=%d",
-                input_scope_generation_, password ? 1 : 0, plain_keys ? 1 : 0);
+                L"InputScope: applied generation=%llu password=%d plain=%d keyboard_off=%d",
+                input_scope_generation_, password ? 1 : 0, plain_keys ? 1 : 0,
+                keyboard_off ? 1 : 0);
             if (password && ime_->HasActiveComposition()) {
                 logger::Log(logger::Level::Info,
                     L"CheckPassword: queueing the end of the composition in secure context");
@@ -9121,8 +9154,21 @@ bool VietnameseIME::EnsureInputScopeCheckedForTextKey(
     return continue_key;
 }
 
+// A password field on a Chromium page. Chromium gives it the scope IS_PRIVATE
+// and nothing else, as it does every field that opts out of learning, so the
+// scope does not say what it is: "ma1" typed into one went in as "má". What
+// does say it is the context, where Chromium turns the keyboard off for
+// password fields and where no field has the focus.
+//
+// Only in Chromium's windows. An emulator or a game may turn it off in a window
+// Neokey types into with synthetic keys.
+bool VietnameseIME::IsChromiumFieldWithKeyboardOff(ITfContext* pic) {
+    return FocusIsChromium() && ContextTurnsKeyboardOff(pic);
+}
+
 // A field whose input scope TSF could not give. In order:
 //
+// - A Chromium field with the keyboard turned off is a password field.
 // - Word's document, or a window that answers for itself whether it is a
 //   password field (Edit, RichEdit): typed as ordinary text, and
 //   IsSecureInputContext still asks the window (ES_PASSWORD,
@@ -9147,7 +9193,10 @@ bool VietnameseIME::ResolveInputScopeWithoutRead(ITfContext* pic) {
     const std::wstring focus_class = GetClassNameOrEmpty(GetBestFocusWindow());
     bool password = false;
     const wchar_t* source = nullptr;
-    if (vn_ime::InputScopeFailureMeansOrdinaryText(focus_class)) {
+    if (IsChromiumFieldWithKeyboardOff(pic)) {
+        password = true;
+        source = L"the keyboard turned off there";
+    } else if (vn_ime::InputScopeFailureMeansOrdinaryText(focus_class)) {
         source = L"the window itself";
     } else {
         if (uia_password_generation_ != generation) {
