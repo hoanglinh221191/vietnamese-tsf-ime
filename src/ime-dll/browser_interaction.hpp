@@ -426,6 +426,28 @@ constexpr std::uint64_t FingerprintTextBeforeWord(
     return hash;
 }
 
+// Whether what follows the caret is nothing anybody typed: line breaks, and
+// what an editor puts in for itself. ChatGPT's editor draws an empty picture
+// right behind the reply it suggests, and the store counts it as a character,
+// U+FFFC. Taken for text, it made the suggestion look like the middle of a
+// message, and a 1 to start the next one turned its "mình" into "mính". A
+// space is not one of these: clicking back to a word to mark it after the
+// space behind it was typed is ordinary.
+inline constexpr bool NothingTypedIn(std::wstring_view after_caret) noexcept {
+    for (const wchar_t c : after_caret) {
+        switch (c) {
+            case L'\n': case L'\r': case L'\u2028': case L'\u2029':
+            case L'\uFFFC':
+            case L'\u200B': case L'\u200C': case L'\u200D':
+            case L'\u2060': case L'\uFEFF':
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
 // Whether that key shows the word before the caret to be one the user wrote.
 //
 // A letter does, while the word still ends in the letter it left there and

@@ -1147,7 +1147,7 @@ private:
     [[nodiscard]] bool TransitoryRewriteAllowed(
         ITfContext* pic, size_t chars_before_caret, wchar_t word_end,
         std::optional<std::uint64_t> text_before_word,
-        bool only_line_breaks_after, bool only_appends_key) const;
+        bool nothing_typed_after, bool only_appends_key) const;
     // Called as a key sink lets go of a real key: `eaten` or left to the host.
     void NoteKeyOutcome(
         ITfContext* pic, WPARAM wParam, LPARAM lParam, bool eaten);

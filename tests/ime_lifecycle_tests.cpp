@@ -2129,6 +2129,8 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
     constexpr wchar_t kOwnText[] = L"xin cho minh|\n\n";
     constexpr wchar_t kSuggestionMinh[] =
         L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh|\n";
+    constexpr wchar_t kSuggestionInEditor[] =
+        L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh|\uFFFC\n\n";
     struct Case {
         WPARAM last_key;          // 0: none in this document yet
         int held_key;
@@ -2167,6 +2169,26 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
         {'H', 0, L"cho m\u00ECn|\n\n", kSuggestionMinh, L'1', vni, false,
          "suggestion: the same last words in front are not the same text",
          L"minh2"},
+
+        // ChatGPT's editor has an empty picture behind the suggestion.
+        {VK_RETURN, 0, L"cam on|", kSuggestionInEditor, L'1', vni, false,
+         "suggestion: 1 is a 1 with the editor's picture behind it"},
+        {0, 0, L"|", kSuggestionInEditor, L'1', vni, false,
+         "suggestion: the same in a new chat"},
+        {VK_RETURN, 0, L"cam on|", kSuggestionInEditor, L's', telex, false,
+         "suggestion: Telex s is an s there"},
+        {VK_RETURN, 0, L"cam on|", L"cho m\u00ECnh|\u200B\n", L'1', vni, false,
+         "suggestion: 1 is a 1 with a zero-width space behind it"},
+        {VK_RETURN, 0, L"cam on|", L"cho m\u00ECnh|\u2028", L'1', vni, false,
+         "suggestion: 1 is a 1 with a line separator behind it"},
+        {VK_RIGHT, 0, kSuggestionInEditor, kSuggestionInEditor, L'1', vni, true,
+         "own text: accepted with Right, the picture still there"},
+        {'H', 0, L"xin cho min|\uFFFC\n", L"xin cho minh|\uFFFC\n", L'2', vni,
+         true, "own text: the word just typed, before a picture", L"minh"},
+        {0, 0, L"|", L"xin cho minh| \n", L'2', vni, true,
+         "own text: clicked back to, before the space typed after it"},
+        {0, 0, L"|", L"xin cho minh|\uFFFC nh\u00E9\n", L'2', vni, true,
+         "own text: clicked into, with a picture and text after the caret"},
 
         {VK_BACK, 0, L"xin cho minhh|\n\n", kOwnText, L'2', vni, true,
          "own text: minhh, Backspace, 2 is the tone"},
@@ -2230,6 +2252,38 @@ void TestSuggestionBeforeCaretIsLeftAlone() {
             BOOL eaten = FALSE;
             ime->OnTestKeyDown(&context, c.key, 0, &eaten);
             Expect((eaten != FALSE) == c.rewrites, c.message);
+        }
+    }
+}
+
+// The whole of it, as the user reported it: a message typed and sent with
+// Enter, the suggestion drawn, and 1 to start the next message. The 1 is the
+// application's, no Backspace goes out and the text stands.
+void TestFirstKeyAfterSentMessage() {
+    for (const bool asks_first : {false, true}) {
+        for (const wchar_t* message : {L"CAM5", L"MINH2", L""}) {
+            ComposedBox box(L"|");
+            std::vector<INPUT> sent;
+            fixture::delivered_input = &sent;
+            box.Type(message);
+            const auto press = [&](WPARAM key) {
+                BOOL eaten = TRUE;
+                if (asks_first) box.ime->OnTestKeyDown(&box.context, key, 1, &eaten);
+                if (eaten) box.ime->OnKeyDown(&box.context, key, 1, &eaten);
+                return eaten != FALSE;
+            };
+            fixture::tick += 100;
+            Expect(!press(VK_RETURN), "sent message: Enter goes to the page");
+            sent.clear();
+            const std::wstring_view suggestion =
+                L"vi\u1EBFt ti\u1EBFp cho m\u00ECnh|\uFFFC\n\n";
+            box.context.Show(suggestion);
+            box.PageShows(suggestion);
+            const std::wstring before = box.context.text;
+            fixture::tick += 1000;
+            Expect(!press(L'1') && sent.empty() && box.context.text == before,
+                   "sent message: 1 after it is a 1");
+            fixture::delivered_input = nullptr;
         }
     }
 }
@@ -2987,6 +3041,7 @@ int main() {
     TestExplorerRenameTypesDigit();
     TestScintillaSecondPressTypesDigit();
     TestSuggestionBeforeCaretIsLeftAlone();
+    TestFirstKeyAfterSentMessage();
     TestRewriteSurvivesLostMarker();
     TestWordThePageEmptiedAway();
     TestLongEditGoesOutInParts();

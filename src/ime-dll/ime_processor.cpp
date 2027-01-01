@@ -1503,10 +1503,10 @@ struct ResolvedReconversionTarget {
     // be true of a working store, so it settles the question for the host.
     bool host_described_text = false;
     // What was read before the selection, up to kReconversionContextChars, and
-    // whether nothing but line breaks was read after it. See
-    // vn_ime::TransitoryRewriteAllowed.
+    // whether nothing anybody typed was read after it. See
+    // vn_ime::NothingTypedIn and TransitoryRewriteAllowed.
     size_t chars_before_caret = 0;
-    bool only_line_breaks_after = false;
+    bool nothing_typed_after = false;
 };
 
 struct ResolvedBrowserUrlToken {
@@ -1935,9 +1935,8 @@ HRESULT ResolveReconversionTarget(TfEditCookie ec, ITfRange* source_range, Resol
         left_fetched == 0 && selected_fetched == 0 && right_fetched == 0;
     target->host_described_text = !target->host_reported_no_text;
     target->chars_before_caret = left_fetched;
-    target->only_line_breaks_after = std::all_of(
-        right_buf.data(), right_buf.data() + right_fetched,
-        [](wchar_t c) { return c == L'\n' || c == L'\r'; });
+    target->nothing_typed_after = vn_ime::NothingTypedIn(
+        std::wstring_view(right_buf.data(), right_fetched));
     if (selected_fetched > kReconversionMaxSelectedChars) return S_FALSE;
 
     // Sized once: an append that outgrew the buffer would free the old one
@@ -3674,7 +3673,7 @@ public:
                     !ime_->TransitoryRewriteAllowed(
                         pic_, target.chars_before_caret, target.word.back(),
                         TextBeforeWordAt(ec, range.Get()),
-                        target.only_line_breaks_after,
+                        target.nothing_typed_after,
                         vn_ime::ReconversionOnlyAppendsKey(
                             target.word, candidate->replacement, ch_, true))) {
                     logger::Log(logger::Level::Debug,
@@ -6873,7 +6872,7 @@ VietnameseIME::MeasureTextBeforeCaret(ITfContext* pic) {
 bool VietnameseIME::TransitoryRewriteAllowed(
     ITfContext* pic, size_t chars_before_caret, wchar_t word_end,
     std::optional<std::uint64_t> text_before_word,
-    bool only_line_breaks_after, bool only_appends_key) const {
+    bool nothing_typed_after, bool only_appends_key) const {
     const LastKeyInDocument key =
         last_key_in_document_ && last_key_in_document_->context == pic
             ? *last_key_in_document_
@@ -6884,7 +6883,7 @@ bool VietnameseIME::TransitoryRewriteAllowed(
             key.word_end, BaseLetterOf(word_end), key.text_before_word,
             text_before_word),
         only_appends_key,
-        only_line_breaks_after && FocusIsChromium(), key.kind);
+        nothing_typed_after && FocusIsChromium(), key.kind);
 }
 
 bool VietnameseIME::HostBoundaryStillInFlight(
