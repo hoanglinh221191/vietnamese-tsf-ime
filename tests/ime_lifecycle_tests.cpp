@@ -742,8 +742,10 @@ struct ImeOwner {
 namespace uia_probe {
 inline unsigned calls = 0;
 inline std::optional<bool> answer;
-std::optional<bool> Probe() { ++calls; return answer; }
-void Reset(std::optional<bool> value) { calls = 0; answer = value; }
+// What the host gets done while UI Automation is being waited for.
+inline std::function<void()> meanwhile;
+std::optional<bool> Probe() { ++calls; if (meanwhile) meanwhile(); return answer; }
+void Reset(std::optional<bool> value) { calls = 0; answer = value; meanwhile = nullptr; }
 }  // namespace uia_probe
 
 void TestScopeFixture() {
@@ -891,6 +893,33 @@ void TestRefusedAndPendingScopeReads() {
     ime->MarkInputScopeCheckPending(&context);
     Expect(ime->EnsureInputScopeCheckedForTextKey(&context) && !ime->IsSecureInputContext(),
            "a failed read where UI Automation reports ordinary text types");
+}
+
+// The read the host only queued runs while UI Automation is being asked. What
+// TSF says of the field stands, whatever UI Automation answers after it: none,
+// or "not a password", took the mark off a password field just found.
+void TestReadDuringUiaQuestion() {
+    for (const InputScope scope : {IS_PASSWORD, IS_NUMBER, IS_DEFAULT}) {
+        for (const std::optional<bool> says :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            fixture::Reset();
+            Context context(scope);
+            ImeOwner ime;
+            ime->focused_is_password_probe_ = &uia_probe::Probe;
+            ime->MarkInputScopeCheckPending(&context);
+            uia_probe::Reset(says);
+            uia_probe::meanwhile = [&] { context.defer_sync = false; context.RunQueued(); };
+            context.defer_sync = true;
+            BOOL eaten = FALSE;
+            ime->OnTestKeyDown(&context, 'A', 1, &eaten);
+            Expect(uia_probe::calls == 1 && !ime->input_scope_check_pending_ &&
+                       ime->is_password_field_ == (scope == IS_PASSWORD) &&
+                       ime->is_plain_keys_field_ == (scope == IS_NUMBER) &&
+                       (eaten != FALSE) == (scope == IS_DEFAULT),
+                   "a read that runs while UI Automation is asked has the last word");
+            uia_probe::Reset(std::nullopt);
+        }
+    }
 }
 
 // Opera, the new Outlook and WhatsApp refused the immediate read now and then
@@ -3031,6 +3060,7 @@ int main() {
     TestReentrantScopeRead();
     TestRefusedAndPendingScopeReads();
     TestRefusedReadIsAskedAgain();
+    TestReadDuringUiaQuestion();
     TestNoSelectionStillReadsScope();
     TestFailedScopeReadByWindow();
     TestChromiumPasswordField();

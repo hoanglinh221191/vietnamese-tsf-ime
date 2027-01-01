@@ -9210,6 +9210,12 @@ bool VietnameseIME::ResolveInputScopeWithoutRead(ITfContext* pic) {
             !IsInputScopeContextCurrent(pic)) {
             return false;
         }
+        // So can the read the host had queued. What it found stands: an answer
+        // from UI Automation, or none, took the mark off a password field TSF
+        // had just reported.
+        if (!input_scope_check_pending_) {
+            return true;
+        }
         if (uia_password_answer_.has_value()) {
             password = *uia_password_answer_;
             source = L"UI Automation";
